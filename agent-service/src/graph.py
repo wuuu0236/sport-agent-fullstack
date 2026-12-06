@@ -4,9 +4,13 @@
 迁移后：同样的语义拆成显式节点与条件边，图结构即文档。
 
     START → plan → validate → dispatch ⇄ dispatch
-                                  ↓（步数走完）
+                                  ↓（层跑完）
                                 review ──PASS──→ synthesize → END
                                   └──ISSUES(且被评节点是 planner)──→ rewrite → synthesize
+
+dispatch 不是「一步一循环」，而是「一层一循环」：validate 之后按 @sN 显式引用把步骤
+分成若干层，**层内并行、层间串行**。所以事件序列的约束是「每个步骤的 start 早于它
+自己的 done」，而不是「第 N 个事件一定是某一步」——并行时 done 的先后取决于谁先跑完。
 
 与文档方案的一处**有意偏差**：分类节点没有放进图里，而是留在入口（app.py 调
 src/intent.classify）。原因是 /chat 的单 Agent 路径不只有「调一个 Agent」这一步——
@@ -23,52 +27,74 @@ src/intent.classify）。原因是 /chat 的单 Agent 路径不只有「调一�
   synthesize 主 Agent 亲自收口；有暂存则附注并发 pending_commit
 """
 import json
+import logging
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
 from . import config, llm, memory, review_rules
-from .agents import agent_catalog, get_agent
+from .agents import get_agent, orchestrate_catalog
 from .skill_loader import match_skills_for
 from .sport_data import SportStore
+
+# 编排过程只在**丢东西**时留痕（丢步 / 截断）。项目其余部分不引日志，这里刻意只做
+# 这一个用途：拆解出问题是「静默」的，事后没有任何线索可查，才需要它。
+log = logging.getLogger(__name__)
 
 # 步骤引用：input 里的 @s1 在执行时替换为 s1 的真实产出（截断防超长）
 _REF_RE = re.compile(r"@(s\d+)")
 _REF_TRUNC = 400
 _MAX_STEPS = 4
+# 同一层最多并行几个子 Agent。定 3 的两个理由：
+# ① 一次 ≤4 步的计划里，无依赖步骤最多也就 3 个，再大用不上；
+# ② 多个子 Agent 打的是同一个 DeepSeek 账号，并发过高会让 token 突发撞限流，
+#    多出来的那点并行收益抵不过一次 429 重试。
+_MAX_PARALLEL = 3
 # BaseAgent._llm 的空串兜底文案：出现即视为「模型没生成」，判该节点失败
 _SENTINEL = "（模型本次未生成内容）"
 
 # 拆解强 schema：只允许输出 JSON 数组，每步含 id/agent/input/expect
+# 角色池只有 4 个（见 agents.ORCHESTRATE_ROLES）：拆解不是「从十个专家里挑」，
+# 而是「这个任务缺哪几块零件」。卡片里的「别用它」比「派它」更能防跑偏——
+# 只写职责时，模型会挑那个看起来最全能的角色，然后把整件事一步干完。
 _PLAN_PROMPT = """你是主 Agent（Supervisor），负责把一个用户任务拆成「由专业子 Agent 执行」的子任务。
 只输出一个 JSON 数组（不要任何其他文字、不要 markdown 代码块）。每项格式：
 {{"id": "s1", "agent": "子agent名", "input": "给该子agent的输入（含必要的上下文）", "expect": "期望产出"}}
 
-可用子 Agent 及职责：
+可用子 Agent 只有下面这 4 个（不允许写别的名字）：
 {catalog}
 
 规则：
-· 最多 4 步；能 1 步完成就不要拆多步；
-· **按任务实际需要选角色，不要套固定管线**。示例：
-  - 伤病排查（「膝盖疼，分析是不是深蹲姿势问题，给康复方案」）→ clinician 判断诱因 +
-    expert 补充依据 + planner 出康复方案；
-  - 跨期对比（「对比上个月和这个月的跑步数据」）→ analyst 取数 + 综合成文，
-    不需要 searcher；
+· 最多 4 步；**能 1 步完成就不要拆多步**；
+· 按任务真实需要挑零件，不要套固定管线。示例：
+  - 伤病排查（「膝盖疼，分析是不是深蹲姿势问题，给康复方案」）→ clinician 判断诱因与就医红线
+    + analyst 查训练负荷是否超量 + planner 出康复期训练调整；
+  - 跨期对比（「对比上个月和这个月的跑步数据」）→ 两次 analyst（input 分别写明「上个月」
+    「这个月」），**不要再加第三步**，主 Agent 会自己综合；
   - 查资料型（「备战半马查最新方法并结合我的水平排计划」）→ searcher + analyst + planner；
   - 单纯汇报（「帮我生成周报」）→ analyst 取数 + planner 成文。
-· 只选用必要的子 Agent。**跨期对比类可以派两次同一角色**（例：「对比上个月和这个月
-  的跑步数据」→ 两次 analyst，input 里分别写明「上个月」「这个月」，最后一步综合），
-  其余情况不重复派同一角色；
+· **不要为了显得完整而凑步数**：只有数据够的，不要拉 searcher；只要成品就够的，
+  不要先插一步「讲讲原理」。上 3 步以上的前提，是真的缺三块不同的东西；
 · 有依赖的步骤必须在 input 里用「@{前序id}」引用其结果（如 @s1），执行时会替换成真实产出。
   **只要这一步用得上前面任一步的产出，就必须写引用**——漏引会导致该步拿不到上下文。"""
+
+# 拆解模型偶尔会吐出已经收敛掉的旧角色名（prompt 残留 / 模型记忆）。显式映射到新池，
+# 而不是静默丢弃整步——丢一步等于用户少拿到一块内容，且没有任何提示。
+# expert 不映射到 clinician：知识解释本该由 coach 直答（单 Agent 路径），硬塞给体态专家会更糟。
+_LEGACY_ROLE_MAP = {"writer": "planner", "general": "planner"}
 
 
 class OrchestrationState(TypedDict, total=False):
     task: str
     steps: list
-    idx: int
+    # 派发分层：layers 是「按依赖分好的层」的下标列表（如 [[0],[1,2],[3]]），
+    # layer_idx 是当前跑到第几层。替换掉原来的 idx（步游标）——串行时两者等价，
+    # 并行时「一步」不再是一个可比的单位，层才是。
+    layers: list
+    layer_idx: int
     results: dict
     review: str
     # 评审未通过、但被评步骤不是 planner（没有可重写的综合品）时的意见。
@@ -117,6 +143,9 @@ def _fallback_plan(task: str) -> list:
              "input": f"{task}\n\n请结合 @s1 的分析结果给出可执行方案",
              "expect": "训练计划"},
         ]
+    # 兜底最后一档：拆解失败时按关键词给一个「单步直答」角色。
+    # 这里刻意**不**强制收敛到 4 个编排角色——保底场景下派 coach/recorder 一步答完，
+    # 比硬塞一个 planner 编计划更诚实（编计划才是真正的降级）。
     from .supervisor import _keyword_route
     name = _keyword_route(task)
     return [{"id": "s1", "agent": name, "input": task, "expect": "直接回答"}]
@@ -140,25 +169,47 @@ def _parse_plan(raw: str) -> list:
         return []
     if not isinstance(steps, list) or not steps:
         return []
-    names = {a["name"] for a in agent_catalog()}
+    names = {a["name"] for a in orchestrate_catalog()}
     valid = []
+    dropped = []
     for s in steps:
         if not isinstance(s, dict):
             continue
         agent = str(s.get("agent") or "").strip()
+        agent = _LEGACY_ROLE_MAP.get(agent, agent)
+        # 池外角色（expert / recorder / coach …）整步丢弃：派它们等于把「多 Agent 协作」
+        # 又交回给一个通才，收敛角色池就白做了。丢了导致计划为空时，上层会走 fallback。
         if agent not in names:
+            dropped.append(agent or "(空)")
             continue
         valid.append({"id": str(s.get("id") or f"s{len(valid) + 1}"),
                       "agent": agent,
                       "input": str(s.get("input") or "(子任务输入缺失)"),
                       "expect": str(s.get("expect") or "")})
+    # 丢步与截断都**必须留痕**。它们都是静默的：用户只看到「这次 2 步」，
+    # 分不清是模型本来就要 2 步，还是它想要 3 步、其中一步被这里吞了；
+    # 排查时没有日志就只能猜（拆解 prompt 一改，这类问题会立刻隐身）。
+    if dropped:
+        log.warning("拆解丢弃了 %d 个不可派发的角色：%s（可用：%s）",
+                    len(dropped), dropped, sorted(names))
+    if len(valid) > _MAX_STEPS:
+        log.warning("拆解产出 %d 步，超过上限 %d，尾部 %d 步被截断：%s",
+                    len(valid), _MAX_STEPS, len(valid) - _MAX_STEPS,
+                    [s["agent"] for s in valid[_MAX_STEPS:]])
     return valid[:_MAX_STEPS]
 
 
-# 需要上游产出的信号：出现这些词说明该步要「基于前面的结果」做事
-_DEP_HINTS = ("结合", "根据", "基于", "参考", "依照", "按照", "汇总", "综合", "基于上文")
-# 产出型角色：这类角色的产出天然应当是「基于上游资料/数据」的
-_DEP_AGENTS = ("planner", "writer", "general")
+# 需要上游产出的信号：出现这些词说明该步要「基于前面的结果」做事。
+# 只收**依赖动词**（结合/根据/基于/参考/依照/按照）。
+# “汇总”“综合”曾是成员，现在移除：它们描述的是**交付物的形态**（「数据汇总」「综合报告」），
+# 而不是「要用谁的东西」——「分析这个月的跑步数据」的输入里写「并做汇总」完全不必等上个月，
+# 却会被判成硬依赖：既让本该并行的两步串行，又把上个月的产出塞进本月分析（污染独立取数）。
+# 真正需要上游的成品由 _DEP_AGENTS（planner）兜住，不靠这两个词。
+_DEP_HINTS = ("结合", "根据", "基于", "参考", "依照", "按照")
+# 产出型角色：这类角色的产出天然应当是「基于上游资料/数据」的。
+# 编排池收敛到 4 个后只剩 planner——writer / general 已并入它（见 agents.ORCHESTRATE_ROLES），
+# 留在这里不会出错，但会让「命中这个词就补引用」的语义看起来比实际更宽，故移除。
+_DEP_AGENTS = ("planner",)
 
 
 def validate_steps(steps: list, task: str = "") -> tuple:
@@ -185,15 +236,49 @@ def validate_steps(steps: list, task: str = "") -> tuple:
         refs = [m.group(1) for m in _REF_RE.finditer(inp)]
         # 2) 补引用
         if i > 0 and prev and not refs:
-            need = any(h in inp for h in _DEP_HINTS) or \
-                any(h in step.get("expect", "") for h in ("综合", "方案", "报告", "计划", "汇总")) or \
-                step["agent"] in _DEP_AGENTS
+            # 只认两类**真**依赖：
+            #   ① 输入里明写了「结合/根据/基于/参考…」——它就是在说要用上游产出；
+            #   ② 该步是产出型角色（planner），成品天然由上游汇总而来。
+            # 曾经还看 expect 里有没有「综合/方案/报告/计划/汇总」，那是个假依赖源：
+            # 「分析这个月的跑步数据」的 expect 是「本月数据汇总」，于是被判成需要 s1 的产出，
+            # 后果是双输——两步被迫串行（并行度没了），本月的分析里还被塞进上个月的数据
+            # （纯净度没了，独立取数变成了带着邻居结论取数）。
+            need = any(h in inp for h in _DEP_HINTS) or step["agent"] in _DEP_AGENTS
             if need:
                 ref_str = " ".join(f"@{p['id']}" for p in prev[:_MAX_STEPS - 1])
                 inp = f"{inp}\n\n请结合 {ref_str} 的产出综合完成本任务"
                 filled.append({"step": step["id"], "added": ref_str})
         out.append({**step, "input": inp.strip()})
     return out, filled
+
+
+def _step_layers(steps: list) -> list:
+    """按 @sN 引用把步骤分层：**层内互不依赖（可并行），层间严格先后**。
+
+    依赖只认**显式引用**（validate_steps 已保证引用只指向真实存在的前序步骤）。
+    为什么不按「顺序相邻就并行」：拆解给出的顺序本身带语义（先算水平、再查资料、
+    最后排计划），按顺序切会把有隐含先后关系的步骤硬拽到一起；而 @sN 是模型亲手
+    写下的依赖，也是唯一能机械判定的证据。
+
+    串行计划自然退化成 [[0],[1],[2]]——并行是「能并才并」，不是「一律并行」。
+
+    返回下标分层，如 [[0], [1, 2], [3]]。
+    """
+    pos = {s["id"]: i for i, s in enumerate(steps)}
+    depth = []
+    for i, s in enumerate(steps):
+        d = 0
+        for m in _REF_RE.finditer(s.get("input") or ""):
+            j = pos.get(m.group(1))
+            # 只认前序步骤：引用后面/不存在的步骤是坏数据（validate_steps 已清掉），
+            # 这里再挡一次，避免它把层算成一个环。
+            if j is not None and j < i:
+                d = max(d, depth[j] + 1)
+        depth.append(d)
+    by_depth = {}
+    for i, d in enumerate(depth):
+        by_depth.setdefault(d, []).append(i)
+    return [by_depth[k] for k in sorted(by_depth)]
 
 
 # ---------------------------------------------------------------- 图构建
@@ -205,36 +290,77 @@ def _build_graph(emit, backend=None):
 
     def plan_node(state: OrchestrationState) -> dict:
         steps = store.plan(state["task"])
+        # steps 保持「agent 名字符串数组」的旧契约（前端/测试都依赖），
+        # keys 是与之等长的稳定步骤 id：前端按 id 建节点，重写才不会覆盖原节点。
         emit({"type": "plan", "steps": [s["agent"] for s in steps],
+              "keys": [s["id"] for s in steps],
               "total": len(steps)})
-        return {"steps": steps, "idx": 0, "results": {}, "used_skills": {}}
+        return {"steps": steps, "results": {}, "used_skills": {}}
 
     def validate_node(state: OrchestrationState) -> dict:
         steps, filled = validate_steps(state["steps"], state.get("task", ""))
-        return {"steps": steps, "filled_refs": filled}
+        # 分层必须放在 validate **之后**：validate 会补 @sN 引用，补之前算出的层是错的
+        # （planner 明明依赖上游，却被判成无依赖，会跟前一步一起并行、拿到空上下文）。
+        return {"steps": steps, "filled_refs": filled,
+                "layers": _step_layers(steps), "layer_idx": 0}
 
     def dispatch_node(state: OrchestrationState) -> dict:
+        """派发**一层**：层内并行，层间靠自环边串起来。
+
+        与迁移前的差别只在「同一层里谁先谁后」——层内按定义没有依赖，也就没有顺序：
+        先把本层所有 agent_start 打出去（前端于是看到多个节点**同时亮**），
+        再按完成顺序打 agent_done（用 as_completed，谁快谁先出）。
+        """
         steps = state["steps"]
-        i = state.get("idx", 0)
-        step = steps[i]
-        name = step["agent"]
+        layers = state.get("layers") or _step_layers(steps)
+        li = state.get("layer_idx", 0)
         n = len(steps)
-        emit({"type": "agent_start", "agent": name, "step": i + 1, "total": n})
+        layer = layers[li] if li < len(layers) else []
         results = dict(state.get("results") or {})
         used = dict(state.get("used_skills") or {})
-        try:
-            out, step_skills = store.dispatch(name, step["input"], results,
-                                              state.get("task", ""))
-            for s in step_skills:
-                used[s["name"]] = used.get(s["name"], 0) + 1
-            results[step["id"]] = {"agent": name, "output": out}
-            emit({"type": "agent_done", "agent": name, "step": i + 1, "total": n,
-                  "output": out[:200] + ("…" if len(out) > 200 else "")})
-        except Exception as e:  # noqa: BLE001
-            results[step["id"]] = {"agent": name, "output": None}
-            emit({"type": "agent_error", "agent": name, "step": i + 1, "total": n,
-                  "error": str(e)})
-        return {"results": results, "idx": i + 1, "used_skills": used}
+        # 进入本层时的结果快照：层内步骤互不依赖，所以彼此都看不到对方的新产出——
+        # 这正是并行成立的代价（依赖就必须写明 @sN，写明就会分层）。
+        # 因此这里不需要锁：worker 只读快照，写 results 的一律在主线程做。
+        snapshot = dict(results)
+
+        for i in layer:
+            step = steps[i]
+            emit({"type": "agent_start", "agent": step["agent"], "step": i + 1,
+                  "total": n, "id": step["id"]})
+
+        def work(i: int):
+            step = steps[i]
+            try:
+                out, step_skills = store.dispatch(step["agent"], step["input"], snapshot,
+                                                  state.get("task", ""))
+                return i, out, step_skills, None
+            except Exception as e:  # noqa: BLE001
+                return i, None, [], e
+
+        def settle(i: int, out, step_skills, err) -> None:
+            step = steps[i]
+            if err is None:
+                for s in step_skills:
+                    used[s["name"]] = used.get(s["name"], 0) + 1
+                results[step["id"]] = {"agent": step["agent"], "output": out}
+                emit({"type": "agent_done", "agent": step["agent"], "step": i + 1,
+                      "total": n, "id": step["id"],
+                      "output": out[:200] + ("…" if len(out) > 200 else "")})
+            else:
+                results[step["id"]] = {"agent": step["agent"], "output": None}
+                emit({"type": "agent_error", "agent": step["agent"], "step": i + 1,
+                      "total": n, "id": step["id"], "error": str(err)})
+
+        if len(layer) <= 1:
+            # 单步层不值得开线程：线程池的建立/切换开销比一次 IO 等待还大。
+            for i in layer:
+                settle(*work(i))
+        else:
+            with ThreadPoolExecutor(max_workers=min(_MAX_PARALLEL, len(layer))) as pool:
+                futures = [pool.submit(work, i) for i in layer]
+                for f in as_completed(futures):
+                    settle(*f.result())
+        return {"results": results, "layer_idx": li + 1, "used_skills": used}
 
     def review_node(state: OrchestrationState) -> dict:
         """Generator-Critic：对最后一个成功产出评审。评审异常一律视为通过。
@@ -258,10 +384,12 @@ def _build_graph(emit, backend=None):
         n = len(steps) + 1
         override = config.CONFIG.review_llm
         reviewer_model = override.get("model") or config.CONFIG.LLM_MODEL
-        emit({"type": "agent_start", "agent": "reviewer", "step": n, "total": n})
+        emit({"type": "agent_start", "agent": "reviewer", "step": n, "total": n,
+              "id": "review"})
         if report["blocking"]:
             review = review_rules.format_issues(report)
             emit({"type": "agent_done", "agent": "reviewer", "step": n, "total": n,
+                  "id": "review",
                   "output": review[:200], "reviewer_model": "规则检查",
                   "rule_blocking": len(report["blocking"])})
         else:
@@ -276,6 +404,7 @@ def _build_graph(emit, backend=None):
                      **override})
                 unavailable = review_rules.is_degraded(review)
                 emit({"type": "agent_done", "agent": "reviewer", "step": n, "total": n,
+                      "id": "review",
                       "output": (review or "")[:200],
                       "reviewer_model": reviewer_model,
                       "review_unavailable": unavailable})
@@ -287,7 +416,7 @@ def _build_graph(emit, backend=None):
                     return {"review": "", "review_issues": "", "review_unavailable": True}
             except Exception as e:  # noqa: BLE001
                 emit({"type": "agent_error", "agent": "reviewer", "step": n, "total": n,
-                      "error": str(e)})
+                      "id": "review", "error": str(e)})
                 # 评审节点异常同样是「没完成评审」，不是「通过」。
                 return {"review": "", "review_issues": "", "review_unavailable": True}
         # 只有「评审不过 + 被评节点是 planner」才值得重写（planner 产出本是综合结果）。
@@ -303,8 +432,10 @@ def _build_graph(emit, backend=None):
         step, out = _last_success(steps, results)
         if not step or not out:
             return {}
-        n = len(steps) + 1
-        emit({"type": "agent_start", "agent": "planner", "step": n, "total": n})
+        n = len(steps) + 2  # 评审占 n-1，重写占 n：重写是**独立一步**，别和原 planner 节点合并
+        rid = f'{step["id"]}:rewrite'
+        emit({"type": "agent_start", "agent": "planner", "step": n, "total": n,
+              "id": rid, "rewrite": True})
         try:
             rewrite = get_agent("planner").handle(
                 f"请根据评审意见重写以下内容，修正所有问题：\n\n【评审意见】\n{state['review']}"
@@ -316,13 +447,15 @@ def _build_graph(emit, backend=None):
             if _deliverable(rewrite):
                 results[step["id"]] = {"agent": "planner", "output": rewrite}
                 emit({"type": "agent_done", "agent": "planner", "step": n, "total": n,
+                      "id": rid, "rewrite": True,
                       "output": rewrite[:200]})
                 return {"results": results}
             emit({"type": "agent_error", "agent": "planner", "step": n, "total": n,
+                  "id": rid, "rewrite": True,
                   "error": "重写失败（模型未生成），保留原产出"})
         except Exception as e:  # noqa: BLE001
             emit({"type": "agent_error", "agent": "planner", "step": n, "total": n,
-                  "error": str(e)})
+                  "id": rid, "rewrite": True, "error": str(e)})
         # 重写没成：planner 那份**刚被评审判过没过**的产出被原样保留，而综合层会直出它。
         # 此时评审意见绝不能丢——否则用户拿到的是「已知有问题」的成品，却没有任何提示。
         # 意见必须走 `review_issues` 通道：`state["review"]` 只服务于重写节点，
@@ -364,10 +497,12 @@ def _build_graph(emit, backend=None):
     g.add_edge(START, "plan")
     g.add_edge("plan", "validate")
     g.add_edge("validate", "dispatch")
-    # dispatch 自循环：一次跑一步（步数在派发前由代码门控写死上限），
-    # 跑完最后一步才进评审——与迁移前的 for 循环语义一致。
+    # dispatch 自循环：**一次跑一层**（层内并行；步数上限仍由代码门控写死），
+    # 跑完最后一层才进评审——与迁移前的 for 循环语义一致，只是同层不再排队。
     g.add_conditional_edges("dispatch",
-                            lambda s: "more" if s.get("idx", 0) < len(s["steps"]) else "done",
+                            lambda s: ("more"
+                                       if s.get("layer_idx", 0) < len(s.get("layers") or [])
+                                       else "done"),
                             {"more": "dispatch", "done": "review"})
     g.add_conditional_edges("review",
                             lambda s: "rewrite" if s.get("review") else "synth",
@@ -388,7 +523,8 @@ class _GraphBackend:
     def plan(self, task: str) -> list:
         if config.CONFIG.mock_mode:
             return _fallback_plan(task)
-        catalog = "\n".join(f"- {a['name']}：{a['description']}" for a in agent_catalog())
+        catalog = "\n".join(f"- {a['name']}：{a['description']}"
+                            for a in orchestrate_catalog())
         prompt = _PLAN_PROMPT.replace("{catalog}", catalog)
         try:
             raw = llm.chat(

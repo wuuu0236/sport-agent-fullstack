@@ -4,6 +4,7 @@ import { ref, type Ref } from 'vue'
 import type { Msg, ThinkingStep } from '../types'
 import {
   sendChat,
+  chatStream,
   checkHealth,
   importImage,
   orchestrate,
@@ -63,12 +64,27 @@ export function useAgentChat(opts: {
     return t
   }
 
-  function stepOf(steps: ThinkingStep[], name: string): ThinkingStep {
-    let s = steps.find((x) => x.name === name)
-    if (!s) {
-      s = { name, label: agentMeta(name).label, status: 'idle' }
-      steps.push(s)
+  /**
+   * 取/建一个步骤节点：**优先按稳定 id 匹配**，没有 id 才回退按 agent 名。
+   * 为什么必须按 id：评审后触发的「planner 重写」agent 名还是 planner，
+   * 按名字去重会把重写结果覆盖到原来那条上——用户看不到「重写」这一步，
+   * 而它恰恰是本项目最值得讲的一段（Generator-Critic 闭环）。
+   */
+  function stepOf(
+    steps: ThinkingStep[],
+    name: string,
+    key?: string,
+    rewrite?: boolean,
+  ): ThinkingStep {
+    const hit = key ? steps.find((x) => x.key === key) : steps.find((x) => x.name === name)
+    if (hit) return hit
+    const s: ThinkingStep = {
+      name,
+      key,
+      label: agentMeta(name).label + (rewrite ? ' · 重写' : ''),
+      status: 'idle',
     }
+    steps.push(s)
     return s
   }
 
@@ -76,21 +92,22 @@ export function useAgentChat(opts: {
   function applyEvent(e: OrchestrateEvent, t: Msg) {
     const steps = t.thinking!.steps
     if (e.type === 'plan' && e.steps) {
-      for (const n of e.steps) stepOf(steps, n)
+      e.steps.forEach((n, i) => stepOf(steps, n, e.keys?.[i]))
     } else if (e.type === 'agent_start' && e.agent) {
-      stepOf(steps, e.agent).status = 'running'
+      stepOf(steps, e.agent, e.id, e.rewrite).status = 'running'
     } else if (e.type === 'agent_done' && e.agent) {
-      const s = stepOf(steps, e.agent)
+      const s = stepOf(steps, e.agent, e.id, e.rewrite)
       s.status = 'done'
       s.output = e.output || ''
     } else if (e.type === 'agent_error' && e.agent) {
-      const s = stepOf(steps, e.agent)
+      const s = stepOf(steps, e.agent, e.id, e.rewrite)
       s.status = 'failed'
       s.output = e.error || e.output || '节点失败'
     } else if (e.type === 'complete') {
       t.thinking!.status = 'done'
       if (e.output) {
-        messages.value.push({ role: 'assistant', text: e.output, agent: 'supervisor' })
+        // 直答（单 Agent）也走这条：agent 以事件里的为准，别一律署名主 Agent
+        messages.value.push({ role: 'assistant', text: e.output, agent: e.agent || 'supervisor' })
       }
     } else if (e.type === 'pending_commit' && e.count) {
       pendingCommit.value = { count: e.count, records: e.records }
@@ -107,6 +124,71 @@ export function useAgentChat(opts: {
     }
   }
 
+  // ---------- 主路径：真实时 SSE（不再「后端全跑完 → 前端 90ms 假回放」） ----------
+  /**
+   * 跑一条 SSE 对话流。
+   *
+   * 时间轴**惰性创建**：只有真的出现 plan（带步骤）或 agent 事件才建协作卡片。
+   * 直答（教练一句话回答）不该出现一张「0 步 · 正在拆解」的空卡片——这正是
+   * 旧实现的观感问题：卡片在事件回放前就建好了，`plan` 还没到，步数就是 0。
+   *
+   * @returns ok=是否正常收到 complete；sawEvent=途中是否已渲染过内容
+   *          （已渲染过就不该再走一次性接口，否则答案会重复出现两条）
+   */
+  function runStream(text: string): Promise<{ ok: boolean; sawEvent: boolean }> {
+    pendingCommit.value = null
+    return new Promise((resolve) => {
+      let trace: Msg | null = null
+      let settled = false
+      const finish = (r: { ok: boolean; sawEvent: boolean }) => {
+        if (settled) return
+        settled = true
+        resolve(r)
+      }
+      chatStream(
+        text,
+        (e) => {
+          const isStep =
+            (e.type === 'plan' && !!e.steps && e.steps.length > 0) ||
+            e.type === 'agent_start' ||
+            e.type === 'agent_done' ||
+            e.type === 'agent_error'
+          if (!trace && isStep) {
+            trace = pushThinking()
+            orchestrating.value = true
+          }
+          if (trace) {
+            applyEvent(e, trace)
+          } else if (e.type === 'complete') {
+            messages.value.push({
+              role: 'assistant',
+              text: e.output ?? '(无回复)',
+              agent: e.agent || 'supervisor',
+            })
+          } else if (e.type === 'pending_commit' && e.count) {
+            pendingCommit.value = { count: e.count, records: e.records }
+          } else if (e.type === 'error') {
+            messages.value.push({
+              role: 'assistant',
+              text: e.message || '处理失败，请稍后重试',
+              agent: 'supervisor',
+            })
+          }
+          if (e.type === 'complete' || e.type === 'error') {
+            orchestrating.value = false
+            finish({ ok: e.type === 'complete', sawEvent: true })
+          }
+        },
+        () => {
+          // 连接断在 complete 之前：把已建的时间轴收尾（否则会永久停在「拆解中」）
+          if (trace) trace.thinking!.status = 'done'
+          orchestrating.value = false
+          finish({ ok: false, sawEvent: !!trace })
+        },
+      )
+    })
+  }
+
   // ---------- 发消息（后端返回 events 时自动升级为编排展示） ----------
   async function send(text: string) {
     const t = text.trim()
@@ -116,18 +198,22 @@ export function useAgentChat(opts: {
 
     busy.value = true
     try {
+      const res = await runStream(t)
+      if (res.ok) return
+      if (res.sawEvent) {
+        // 流中途断了，但已经渲染过产出：只补一句提示，不重发请求（重发会得到两份答案）
+        messages.value.push({
+          role: 'assistant',
+          text: '（连接中断，以上为已产出的部分。可重试一次。）',
+          agent: 'supervisor',
+        })
+        return
+      }
+      // 一点事件都没收到（网关未起 / 代理掐断）→ 降级回一次性接口，别让用户空手
       const data = await sendChat(t)
       if (data.events && data.events.length) {
-        // 编排事件按 90ms 节奏依次渲染，模拟实时协作过程
-        orchestrating.value = true
-        pendingCommit.value = null
         const trace = pushThinking()
-        const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
-        for (let i = 0; i < data.events.length; i++) {
-          applyEvent(data.events[i], trace)
-          if (i < data.events.length - 1) await sleep(90)
-        }
-        orchestrating.value = false
+        for (const e of data.events) applyEvent(e, trace)
       } else {
         messages.value.push({
           role: 'assistant',

@@ -9,6 +9,7 @@
 全部用打桩后端跑，不调 LLM、不碰真实数据目录。
 """
 import pytest
+import threading
 
 from src import graph as graph_mod
 from src.graph import _GraphBackend, _review_failed, run_orchestration, validate_steps
@@ -70,7 +71,18 @@ def _run(steps, backend=None, expected_events=None):
 
 
 class TestEventSequence:
+    """事件序列的**约束**（不再是固定顺序）。
+
+    并行派发上线后，「第 N 个事件一定是某一步」不再是契约：同层步骤谁先跑完谁先出
+    agent_done。仍然必须成立的只有三条：
+      ① start / plan 在最前，complete 在最后；
+      ② 每个步骤的 start 早于自己的 done（同一个 id）；
+      ③ 评审在**所有**步骤之后、complete 之前。
+    """
+
     def test_event_types_match_frontend_contract(self):
+        # 这组是**串行**计划：planner 属产出型角色，validate 会给它补 @s1，
+        # 于是落进第 2 层，顺序是确定的。
         steps = _steps("analyst", "planner")
         out, _used, events, _b = _run(steps)
         assert [e["type"] for e in events] == [
@@ -84,10 +96,34 @@ class TestEventSequence:
         assert events[-1]["final"] is True
         assert events[-1]["output"] == out   # complete 携带的正是最终输出
 
+    def test_every_step_starts_before_its_own_done(self):
+        # 并行计划的顺序不固定，但「每个人先开工后收工」必须成立。
+        steps = _steps("analyst", "searcher", "planner")
+        _out, _u, events, _b = _run(steps)
+        assert [e["type"] for e in events][:2] == ["start", "plan"]
+        assert events[-1]["type"] == "complete"
+        for sid in ("s1", "s2", "s3"):
+            starts = [k for k, e in enumerate(events)
+                      if e["type"] == "agent_start" and e.get("id") == sid]
+            dones = [k for k, e in enumerate(events)
+                     if e["type"] in ("agent_done", "agent_error") and e.get("id") == sid]
+            assert len(starts) == 1 and len(dones) == 1, f"{sid} 的 start/done 必须各一次"
+            assert starts[0] < dones[0], f"{sid} 的 done 早于自己的 start"
+        # 评审严格在最后一步之后
+        review_at = [k for k, e in enumerate(events)
+                     if e["type"] == "agent_start" and e.get("id") == "review"]
+        last_step_at = max(k for k, e in enumerate(events)
+                           if e["type"] in ("agent_done", "agent_error")
+                           and e.get("id") in ("s1", "s2", "s3"))
+        assert review_at[0] > last_step_at
+
     def test_dispatch_runs_once_per_step(self):
         steps = _steps("analyst", "searcher", "planner")
         _out, _u, events, backend = _run(steps)
-        assert [d["agent"] for d in backend.dispatched] == ["analyst", "searcher", "planner"]
+        # analyst / searcher 之间没有 @ 引用 → 同层并行，完成顺序不保证，
+        # 所以这里只锁「每个步骤恰好派发一次」，不锁先后。
+        assert sorted(d["agent"] for d in backend.dispatched) == \
+            ["analyst", "planner", "searcher"]
         assert events[1]["steps"] == ["analyst", "searcher", "planner"]
         assert events[1]["total"] == 3
 
@@ -110,6 +146,79 @@ class TestEventSequence:
         assert events[-1]["count"] == 1
         # 暂存附注必须出现在**返回文本**里（complete 事件里的 output 不含附注，与迁移前一致）
         assert "等待确认后入库" in out
+
+
+# ---------------------------------------------------------------- 1.5 并行派发
+
+
+class TestParallelDispatch:
+    """层内并行、层间串行。
+
+    这几条锁的是「并行没有破坏依赖语义」：没有 @sN 引用的步骤同层并行；一旦写了引用，
+    就必须等上一层跑完——否则子 Agent 拿到空上下文，会产出一份「看着完整但缺料」的
+    报告，而这种缺料是静默的。
+    """
+
+    def test_independent_steps_share_one_layer(self):
+        from src.graph import _step_layers
+        steps = [{"id": "s1", "agent": "analyst", "input": "分析上个月的跑步数据"},
+                 {"id": "s2", "agent": "analyst", "input": "分析这个月的跑步数据"},
+                 {"id": "s3", "agent": "planner", "input": "结合 @s1 @s2 出对比报告"}]
+        assert _step_layers(steps) == [[0, 1], [2]]
+
+    def test_explicit_ref_splits_layers(self):
+        from src.graph import _step_layers
+        steps = [{"id": "s1", "agent": "analyst", "input": "取数"},
+                 {"id": "s2", "agent": "planner", "input": "结合 @s1 出计划"}]
+        assert _step_layers(steps) == [[0], [1]]
+
+    def test_dangling_or_forward_ref_does_not_merge_or_loop(self):
+        # 引用不存在的 s9、或引用后面的 s2：都不该产生依赖（否则会自己等自己 → 死锁）
+        from src.graph import _step_layers
+        steps = [{"id": "s1", "agent": "analyst", "input": "看 @s9 和 @s2"},
+                 {"id": "s2", "agent": "searcher", "input": "查资料"}]
+        assert _step_layers(steps) == [[0, 1]]
+
+    def test_planner_never_shares_a_layer_with_upstream(self):
+        # 端到端确认：validate 补上 @s1 之后，planner 必须单独成层。
+        # 这是「并行不会让 planner 拿不到上游产出」的关键防线。
+        from src.graph import _step_layers
+        steps, _filled = validate_steps(
+            [{"id": "s1", "agent": "analyst", "input": "取数", "expect": ""},
+             {"id": "s2", "agent": "planner", "input": "排下月计划", "expect": ""}],
+            "排计划")
+        assert _step_layers(steps) == [[0], [1]]
+
+    def test_two_steps_really_run_at_the_same_time(self):
+        # Barrier：两个步骤必须同时在跑。若实现退化成串行，先到的一方等不到另一方，
+        # 3 秒后超时抛 BrokenBarrierError → dispatch 抛错 → 出现 agent_error。
+        class _BarrierBackend(StubBackend):
+            def __init__(self, steps, pair):
+                super().__init__(steps)
+                self.pair = set(pair)
+                self.barrier = threading.Barrier(len(pair), timeout=3.0)
+
+            def dispatch(self, name, inp, results, task=""):
+                self.dispatched.append({"agent": name, "input": inp})
+                if name in self.pair:
+                    self.barrier.wait()
+                return f"{name}：{STUB_OUT}", []
+
+        steps = _steps("analyst", "searcher", "planner")
+        backend = _BarrierBackend(steps, ("analyst", "searcher"))
+        _out, _u, events, _b = _run(steps, backend)
+        assert [e for e in events if e["type"] == "agent_error"] == []
+        assert {e["agent"] for e in events if e["type"] == "agent_done"} \
+            >= {"analyst", "searcher"}
+
+    def test_same_layer_starts_are_emitted_before_any_done(self):
+        # 前端「两个节点同时亮」就靠这个：本层所有 agent_start 先发出去，再发 done。
+        steps = _steps("analyst", "searcher", "planner")
+        _out, _u, events, _b = _run(steps)
+        first_done = min(k for k, e in enumerate(events) if e["type"] == "agent_done")
+        starts = [k for k, e in enumerate(events) if e["type"] == "agent_start"
+                  and e.get("id") in ("s1", "s2")]
+        assert len(starts) == 2 and max(starts) < first_done
 
 
 # ---------------------------------------------------------------- 2. 评审与重写
@@ -158,6 +267,16 @@ class TestReviewGate:
         assert "重写后的周报" in out                    # 重写结果进入最终输出
         assert any(e.get("agent") == "planner" and e["type"] == "agent_done"
                    for e in events)
+        # 重写必须是**独立一步**：事件带稳定 id 且标 rewrite。否则前端按 agent 名
+        # 去重时，重写会覆盖掉原 planner 节点 → 时间轴上「评审→重写」整段看不见。
+        plan_ev = next(e for e in events if e["type"] == "plan")
+        assert plan_ev["keys"] == ["s1", "s2"]         # 与 steps 等长的稳定 id
+        rewrite_evs = [e for e in events if e.get("rewrite")]
+        assert rewrite_evs, "重写事件必须带 rewrite 标记"
+        assert {e["id"] for e in rewrite_evs} == {"s2:rewrite"}
+        # 原步骤的事件也带 id，前后端才不会靠「agent 名」猜是谁
+        assert {e["id"] for e in events
+                if e["type"] == "agent_done" and not e.get("rewrite")} >= {"s1", "s2"}
 
     def test_non_planner_issues_does_not_rewrite(self, monkeypatch):
         # 最后成功节点是 analyst 时，即使评审不过也不重写（无综合品可改）
@@ -426,6 +545,37 @@ class TestValidateSteps:
         raw[1]["expect"] = "另一批资料"
         steps, filled = validate_steps(raw)
         assert filled == []
+
+    def test_expect_keyword_alone_is_not_a_dependency(self):
+        """真实踩过的坑：expect 里有「汇总」二字，不等于这一步要上游的产出。
+
+        「分析这个月的跑步数据」的 expect 是「本月数据汇总」，旧实现据此给它补了 @s1，
+        后果是双输——两步被迫串行（并行度没了），本月的分析里还被塞进上个月的数据
+        （独立取数被污染）。依赖只能由「输入里的结合/根据」或「产出型角色」决定。
+        """
+        raw = _steps("analyst", "analyst")
+        raw[0]["expect"] = "上个月跑步数据汇总"
+        raw[1]["expect"] = "这个月跑步数据汇总"
+        steps, filled = validate_steps(raw)
+        assert filled == []
+        assert "@s1" not in steps[1]["input"]
+
+    def test_deliverable_word_in_input_is_not_a_dependency(self):
+        # 「并做汇总」说的是交付物长什么样，不是「用上游的东西」。
+        # 真需要上游的成品由 planner 这个**角色**判定兜住，不该靠这两个词连带一片。
+        raw = _steps("analyst", "analyst")
+        raw[1]["input"] = "分析这个月的跑步数据，并做汇总"
+        steps, filled = validate_steps(raw)
+        assert filled == []
+        assert "@s1" not in steps[1]["input"]
+
+    def test_explicit_dependency_verb_still_fills(self):
+        # 反向保险：真的写了「结合」就必须补引用，别为了并行把上下文丢掉。
+        raw = _steps("analyst", "searcher")
+        raw[1]["input"] = "查最新的半马训练方法，并结合我的水平整理"
+        steps, filled = validate_steps(raw)
+        assert "@s1" in steps[1]["input"]
+        assert filled and filled[0]["step"] == "s2"
 
 
 # ---------------------------------------------------------------- 4. 拆解兜底模板

@@ -91,6 +91,44 @@ public class ChatController {
         return callAgent("/chat", body);
     }
 
+    /**
+     * 主对话的 SSE 版本：把 Python `/chat?stream=1` 的事件流原样透传前端。
+     *
+     * 为什么需要它：`/api/chat` 是同步的——后端把整条编排跑完（常 20–40s）才一次性
+     * 返回事件数组，前端只能按 90ms 假回放：看板上的「正在拆解」与真实进度无关，
+     * 中途刷新还会把时间轴卡在 0 步。这条端点让事件真的边跑边到。
+     *
+     * 事件格式与 /api/orchestrate 一致（start / plan / agent 系列 / complete / error），
+     * 前端可复用同一套渲染；区别是它覆盖「直答 / 记忆 / 计划 / 编排」全部意图分支。
+     */
+    @GetMapping(value = "/chat/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter chatStream(@RequestParam("message") String message) {
+        // 300s：与编排端点同一上限（单节点重试 + 多节点串行）
+        SseEmitter emitter = new SseEmitter(300000L);
+        Orchestrator forwarder = new Orchestrator(agentBaseUrl, agentToken, "/chat");
+        CompletableFuture.runAsync(() -> {
+            try {
+                forwarder.run(message, ev -> {
+                    try {
+                        emitter.send(SseEmitter.event().data(ev));
+                    } catch (IOException ex) {
+                        throw new RuntimeException(ex);
+                    }
+                });
+            } catch (Exception ex) {
+                try {
+                    emitter.send(SseEmitter.event()
+                            .data(Map.of("type", "error", "message", ex.getMessage())));
+                } catch (IOException ignored) {
+                    // 连接可能已经断开，忽略
+                }
+            } finally {
+                emitter.complete();
+            }
+        }, ORCHESTRATION_POOL);
+        return emitter;
+    }
+
     @PostMapping("/import-image")
     public Map<String, Object> importImage(@RequestParam("file") MultipartFile file) {
         try {

@@ -97,7 +97,34 @@ export function msgKey(id: string): string {
 }
 
 export function loadMessages(id: string): Msg[] {
-  return read<Msg[]>(msgKey(id), [])
+  return settleThinking(read<Msg[]>(msgKey(id), []))
+}
+
+/**
+ * 恢复会话时把「还在转圈」的时间轴收尾。
+ *
+ * 为什么需要：消息是 deep watch 直接落 localStorage 的。事件流一旦被中断
+ * （刷新页面 / 切模块 / 关标签 / 网关重启），最后那条 thinking 消息会带着
+ * `status='running'`、甚至 `steps=[]` 原样存下来；恢复后没有任何代码会把
+ * 它改回 done，于是卡片永久停在「0 步 · 正在拆解与派发…」——看起来像
+ * 「多 Agent 根本没跑」，其实早跑完了（甚至答案都已经在下一条消息里）。
+ *
+ * 收尾口径：卡片置 done；中断时仍在 running 的节点标 failed 并注明「已中断」，
+ * 不假装完成（那也是另一种撒谎）。
+ */
+function settleThinking(list: Msg[]): Msg[] {
+  for (const m of list) {
+    if (m.role !== 'thinking' || !m.thinking) continue
+    if (m.thinking.status !== 'running') continue
+    m.thinking.status = 'done'
+    for (const s of m.thinking.steps) {
+      if (s.status === 'running') {
+        s.status = 'failed'
+        s.output = s.output || '（中断：未拿到该节点结果）'
+      }
+    }
+  }
+  return list
 }
 
 export function saveMessages(id: string, msgs: Msg[]): void {

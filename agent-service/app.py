@@ -109,10 +109,33 @@ def _summarize_events(events: list) -> str:
 
 
 @app.post("/chat")
-def chat(req: ChatReq):
+def chat(req: ChatReq, stream: int = 0):
+    """一站式对话入口：意图管线 → 单 Agent 直答 或 多 Agent 编排。
+
+    stream=1 → SSE 事件流，**边跑边推**（主路径真实时：前端不再等后端全跑完
+    再按 90ms 假回放；编排走到哪一步，看板就刷到哪一步）；
+    默认 → 一次性 JSON，契约不变（`{agent, output, metadata}`，编排时额外带
+    `events` / `mode`，测试与非 SSE 客户端仍走这条）。
+    """
     # 短期会话记忆落盘：用户消息先 append，助理回复后再 append。
     # BaseAgent._llm 会自动把最近 N 条 session_turns 注入上下文，多轮追问才有记忆。
     memory.append_session("user", req.message)
+    if stream:
+        return StreamingResponse(_chat_stream(req), media_type="text/event-stream")
+    # 非流式：事件只用于「编排时随响应带回 events」，单 Agent 分支的 complete 丢弃。
+    return _chat_dispatch(req, lambda _e: None)
+
+
+def _chat_dispatch(req: ChatReq, emit) -> dict:
+    """执行 /chat 的完整意图管线，每个出口都 emit 一次 complete。
+
+    为什么把管线抽出来：SSE 与 JSON 两条路径必须共用**同一份**意图判定，
+    否则「哪些消息走编排」会出现两份实现、必然漂移（同 graph.py 不开分类节点的理由）。
+    complete 事件统一携带 agent 名——单 Agent 直答靠它告诉前端「这答案是谁出的」。
+    """
+    def done(agent: str, out: str, metadata: dict | None = None) -> dict:
+        emit({"type": "complete", "status": "ok", "agent": agent, "output": out})
+        return {"agent": agent, "output": out, "metadata": metadata or {}}
 
     # 技能蒸馏 / 补丁（元动作，整体优先）：
     # 「存技能：<主题> <正文>」「patch 技能 <name>：<补丁>」原先只在旧入口 server.py
@@ -128,7 +151,7 @@ def chat(req: ChatReq):
         except Exception as e:
             out = f"技能操作失败：{e}"
         memory.append_session("assistant", out)
-        return {"agent": "skill", "output": out, "metadata": {}}
+        return done("skill", out)
 
     # 计划应用意图（必须最先判断）：用户对待确认计划回复「替换当前计划」/「加入第二方案」。
     # 注意：不能放到记忆意图之后——「加入」是记忆触发词之一，会误被 is_memory_intent
@@ -148,7 +171,7 @@ def chat(req: ChatReq):
                 "可以直接说「帮我生成减脂三分化计划」。"
             )
         memory.append_session("assistant", out)
-        return {"agent": "plan_manager", "output": out, "metadata": {}}
+        return done("plan_manager", out)
 
     # 记忆意图（记住/记下/记入/存入/放进…）必须先于目标变更检测：
     # 「我想起来了，你记得吗」这类回忆句会被 _detect_goal 的「我想」正则截走，
@@ -160,14 +183,18 @@ def chat(req: ChatReq):
         except Exception as e:
             raise _agent_error("memory", e)
         memory.append_session("assistant", out)
-        return {"agent": "memory", "output": out, "metadata": {}}
+        return done("memory", out)
 
     # 训练目标变更意图（如「我要体测」「我想增肌」「目标换成…」）。
     # 这类消息既是画像更新，也隐含要新计划，因此直接生成计划并询问应用方式，
     # 不能交给记忆 Agent 只写 USER.md，否则计划模块不会联动刷新。
     goal = _detect_goal(req.message)
     if goal:
-        return _handle_goal_change(req.message, goal)
+        res = _handle_goal_change(req.message, goal)
+        # 目标变更内部已生成计划并落待确认，这里补一条 complete 让 SSE/前端有收尾信号
+        emit({"type": "complete", "status": "ok",
+              "agent": res.get("agent", "coach"), "output": res.get("output", "")})
+        return res
 
     # 生成/更新计划意图：用户明确要生成新计划且没有待确认计划时，直接生成并询问如何应用
     if _is_plan_generate_intent(req.message):
@@ -191,7 +218,7 @@ def chat(req: ChatReq):
         except Exception as e:
             out = f"生成计划时出错：{e}。你可以换个说法再试。"
         memory.append_session("assistant", out)
-        return {"agent": "plan_manager", "output": out, "metadata": {}}
+        return done("plan_manager", out)
 
 
     # 自动升级：复杂任务自动走多 Agent 主从编排，普通问答 / 记录仍走单 Agent 路由。
@@ -203,7 +230,8 @@ def chat(req: ChatReq):
     if decision["kind"] == ORCHESTRATE:
         events: list = []
         def _emit(e):
-            events.append(e)
+            events.append(e)   # 供 _summarize_events 与非流式返回 events
+            emit(e)            # 同步推给调用方：SSE 下就是实时帧
         sv = SupervisorAgent()
         final = sv.run(req.message, emit=_emit)
         # 中间产出先入 session（一条摘要），再写最终成品——顺序反映真实发生次序。
@@ -237,12 +265,10 @@ def chat(req: ChatReq):
     except Exception as e:
         raise _agent_error(name, e)
     memory.append_session("assistant", out)
-    return {
-        "agent": name,
-        "output": out,
-        "metadata": {"used_skills": [s.get("name") for s in skills],
-                     "intent": decision},
-    }
+    # 单 Agent 直答也走 complete 事件：SSE 客户端靠 agent 字段决定气泡署名，
+    # 同时「没有 plan 事件」就是前端的判据——直答不建协作时间轴（避免 0 步空卡片）。
+    return done(name, out, {"used_skills": [s.get("name") for s in skills],
+                            "intent": decision})
 
 
 @app.post("/agent/{name}")
@@ -551,6 +577,36 @@ def _stage_import_data(data: dict) -> dict:
     except Exception:  # noqa: BLE001
         return None
     return None
+
+
+def _chat_stream(req: ChatReq):
+    """SSE 生成器：把 /chat 管线产生的每个事件**实时**推给前端。
+
+    与 `_supervise_stream` 的区别：这里跑的是完整意图管线（技能蒸馏 / 计划应用 /
+    记忆 / 目标变更 / 计划生成 / 编排 / 单 Agent 直答），而不只是编排。
+    所以主路径可以「发出去就看见进度」，不必等后端全跑完再假回放。
+    """
+    q = Queue()
+
+    def worker():
+        try:
+            _chat_dispatch(req, q.put)
+        except HTTPException as e:
+            # 内部异常已脱敏成 HTTPException（见 _agent_error），这里只把 detail 给前端
+            q.put({"type": "error", "message": str(e.detail)})
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            # 必须以 error 事件收尾：静默截断在前端表现为「转圈停了 + 空白」
+            q.put({"type": "error", "message": f"处理失败：{e}"})
+        finally:
+            q.put(None)
+
+    threading.Thread(target=worker, daemon=True).start()
+    while True:
+        e = q.get()
+        if e is None:
+            break
+        yield f"data: {json.dumps(e, ensure_ascii=False)}\n\n"
 
 
 def _supervise_stream(task: str):

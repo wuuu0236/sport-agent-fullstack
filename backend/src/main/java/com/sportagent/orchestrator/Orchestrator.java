@@ -31,23 +31,34 @@ public class Orchestrator {
     private static final int READ_TIMEOUT_MS = 300_000;
 
     private final ObjectMapper mapper = new ObjectMapper();
-    private final String superviseUrl;
+    /** 目标 SSE 端点（已带 ?stream=1）：默认 /supervise，也可以是 /chat（主路径实时化用）。 */
+    private final String streamUrl;
     private final String token;
 
     public Orchestrator(String baseUrl, String token) {
+        this(baseUrl, token, "/supervise");
+    }
+
+    /**
+     * @param path 目标路径，如 "/supervise" 或 "/chat"；本类自动补 ?stream=1。
+     *             两条路径的事件格式一致（start / plan / agent 系列 / complete / error），
+     *             所以前端可复用同一套事件渲染，不必区分「编排」与「直答」。
+     */
+    public Orchestrator(String baseUrl, String token, String path) {
         String base = baseUrl == null || baseUrl.isBlank()
                 ? "http://127.0.0.1:8001" : baseUrl.trim();
         if (base.endsWith("/")) {
             base = base.substring(0, base.length() - 1);
         }
-        this.superviseUrl = base + "/supervise";
+        String p = (path == null || path.isBlank()) ? "/supervise" : path.trim();
+        this.streamUrl = base + p + (p.contains("?") ? "&stream=1" : "?stream=1");
         this.token = token == null ? "" : token.trim();
     }
 
     public void run(String userMessage, Consumer<Map<String, Object>> emit) {
         HttpURLConnection conn = null;
         try {
-            URL url = new URL(superviseUrl + "?stream=1");
+            URL url = new URL(streamUrl);
             conn = (HttpURLConnection) url.openConnection();
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS);
