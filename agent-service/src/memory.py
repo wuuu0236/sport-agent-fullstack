@@ -51,6 +51,7 @@ import time
 from contextlib import contextmanager
 
 from . import config, llm
+from .sqlite_wal import keeper
 
 # 仅用于 Markdown 只读视图导出（保持旧 § 格式，便于人读与回退）
 _DELIM = "\n§\n"
@@ -191,6 +192,9 @@ def _db():
     """
     path = config.CONFIG.MEMORY_DB
     path.parent.mkdir(parents=True, exist_ok=True)
+    # 看门连接：没有常开连接时，最后一个连接关闭会把 -wal unlink 掉，正在打开的新连接
+    # 会撞上「句柄指向已删除文件」的只读态（多线程并发写入时实测可复现）。见 sqlite_wal。
+    keeper(path)
     conn = sqlite3.connect(path, timeout=5.0)
     conn.row_factory = sqlite3.Row
     try:

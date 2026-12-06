@@ -6,10 +6,18 @@
 import json
 import datetime
 import sqlite3
+import time
 import uuid
 from contextlib import contextmanager
 
 from . import config
+from .sqlite_wal import is_transient, keeper
+
+# 暂存库「打开期」的重试参数（见 _staged_db 的说明）：3 次、退避 50ms/100ms。
+# 退避很小是因为要等的东西不是锁，而是另一个线程把 -wal 建回来——那是微秒级的事，
+# 等太久只是让调用方白等。
+_DB_OPEN_RETRIES = 3
+_DB_OPEN_BACKOFF = 0.05
 
 # 心率 5 区模型（基于最大心率 HRmax 百分比）
 _ZONES = [
@@ -98,23 +106,46 @@ def _staged_db():
       结果都对，不该让调用方为此失败。
     · 建表语句每次连接都跑一遍（`IF NOT EXISTS`，成本可忽略），省掉一个「是否已初始化」
       的模块级标志位——那个标志位本身就是测试里常被忘掉重置的坑。
+    ＊还有一条最关键的：库里必须**始终有一条连接开着**，否则 WAL 的 -wal 文件会在最后一个
+      连接关闭时被删掉，正在打开的新连接会撞上「句柄指向已删除文件」的只读态。见 sqlite_wal.keeper。
     """
     path = _staged_db_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except Exception:
         pass
-    conn = sqlite3.connect(path, timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    try:
-        conn.execute("PRAGMA busy_timeout=5000")
+    keeper(path)   # 先确保看门连接在，-wal 才不会被别人 unlink
+    # 建连接 + 建表这一段是**幂等**的（CREATE TABLE IF NOT EXISTS、ALTER 失败即忽略），
+    # 所以可以直接重试；而 yield 之后的写入绝不重试（重试可能重复插入，破坏抢占语义）。
+    #
+    # 为什么必须重试（2026-12-06 抓到的真因，不是猜的）：
+    #   WAL 模式在「最后一个连接关闭」时会把 -wal 文件删掉。8 个线程高频开/关短连接时，
+    #   某线程可能刚好在别人删 -wal 的窗口里打开库：文件句柄仍在（指向已删除的 inode），
+    #   但拿不到可写的 WAL → 建表语句直接抛 `attempt to write a readonly database`
+    #   （SQLITE_READONLY）。它跟锁无关，所以 busy_timeout 兜不住，只能重开连接。
+    #   真实使用里同样会踩：用户点「确认」的同时定时任务在暂存，概率低但存在。
+    conn = None
+    for attempt in range(_DB_OPEN_RETRIES):
+        conn = sqlite3.connect(path, timeout=5.0)
+        conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.OperationalError:
-            pass  # 并发首次建库时别人正在切 WAL；不吃 busy_timeout，容忍即可
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.executescript(_SCHEMA)
-        _migrate(conn, path)
+            conn.execute("PRAGMA busy_timeout=5000")
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.OperationalError:
+                pass  # 并发首次建库时别人正在切 WAL；不吃 busy_timeout，容忍即可
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.executescript(_SCHEMA)
+            _migrate(conn, path)
+            break
+        except sqlite3.OperationalError as e:
+            conn.close()
+            conn = None
+            # 只重试**瞬时**的打开期错误；其他错误（权限、磁盘满）重试只是拖延
+            if attempt == _DB_OPEN_RETRIES - 1 or not is_transient(e):
+                raise
+            time.sleep(_DB_OPEN_BACKOFF * (attempt + 1))
+    try:
         yield conn
         conn.commit()
     finally:
