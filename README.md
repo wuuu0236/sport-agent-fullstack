@@ -14,7 +14,8 @@
 
 1. **Claude Code 式主-从多 Agent 协作（分级触发 + LangGraph 编排）**——健身域问题统一由谭成义人格教练单 Agent 直答；  
    多专长协作任务才升级编排（由 `src/intent.py` 的 **LLM 结构化分类**判定，关键词规则仅作 mock/失败兜底）：主 Agent 用 LLM 把任务拆成结构化子任务（强 JSON schema，**拆几步、派给谁、写不写 @**、子 Agent 白名单校验），  
-   再经**依赖校验**（`@sN` 漏引自动补、无效引用清除）后逐节点**代码门控派发**，只回收产出摘要（截断防超长），最后由主 Agent 亲自综合收口。  
+   再经**依赖校验**（`@sN` 漏引自动补、无效引用清除）→ **按 `@sN` 引用分层** → 逐层**代码门控派发**：
+层内互不依赖的步骤**并行**跑、层间严格等上游，只回收产出摘要（截断防超长），最后由主 Agent 亲自综合收口。  
    整个主循环是 **LangGraph StateGraph**（plan → validate → dispatch ⇄ → review → rewrite → synthesize），条件边表达分支而不是散落的 if。  
    记录解析 / 数据计算类子 Agent（recorder / analyst）全程为确定性代码、不调 LLM；康复知识库（clinician）以确定性知识库为主体，真实模式下仍会调一次 LLM 把知识组织成回复。  
    协作全程通过 **SSE 实时推送**到前端看板：拆解了哪几步、谁在跑、谁失败、谁产出，全部**肉眼可见**。
@@ -42,17 +43,17 @@
 
 ```
 两条发送路径（都由用户在输入框触发）：
-  A) 普通发送 → 前端 useAgentChat.send() → POST /api/chat（一次性返回）
-     后端若判定需编排，会随响应带回 events[]，前端按 90ms 逐条回放成协作时间轴（非 SSE）
+  A) 普通发送 → useAgentChat.send() → EventSource 订阅 /api/chat/stream（**真 SSE，边跑边推**）
+     ——主路径。编排走到哪一步，看板就刷到哪一步；接口同时保留非流式 JSON 形态（`POST /api/chat`）供脚本/测试用
   B) 手动点「多 Agent 编排」→ orchestrateNow() → EventSource 订阅 /api/orchestrate(SSE)
-     ——真正的 SSE 实时推送只在这条路径上
+     ——同一条后端管线的显式入口（`/supervise?stream=1`），用来绕过意图分类强制走编排
 
   走不走编排由后端 src/intent.py 的 LLM 分类决定（与前端选哪条发送路径无关）
-  ↓ Java 网关 :8080 —— Orchestrator 薄转发：POST 8001/supervise?stream=1，读帧重组后透传
+  ↓ Java 网关 :8080 —— Orchestrator 薄转发：A 路径 POST 8001/chat?stream=1、B 路径 POST 8001/supervise?stream=1，读帧重组后原样透传
   ↓ Python 主 Agent :8001 —— LangGraph StateGraph（src/graph.py）
       start → plan(LLM 拆解→JSON steps；失败→按任务类型分档的代码兜底)
-           → validate(依赖校验：@sN 漏引自动补、无效引用清除)
-           → dispatch ⇄ dispatch（逐节点：替换@s1→调子Agent→空/哨兵判失败→agent_done|agent_error）
+           → validate(依赖校验：@sN 漏引自动补、无效引用清除；随后**按 @sN 引用分层**)
+           → dispatch ⇄ dispatch（**一层一轮**：本层所有 start 先发出去 → 层内并行执行 → 按完成顺序发 done）
            → review(规则检查先短路 → 放行后一次带结构化清单的 LLM 评审；配 REVIEW_MODEL 则换模型做这次评审) ──ISSUES 且被评节点是 planner──→ rewrite(仅重写一次) → synthesize
            → synthesize(单步/最后成功步是 planner 且产出**可交付**（非空、非哨兵、非降级文案）才直接用；否则主 Agent 亲自 LLM 综合)
            → complete(output, final) → 若有暂存 → pending_commit(count, records)
@@ -61,15 +62,29 @@
   ↓ 数据层 —— recorder 解析 → 暂存队列（SQLite，WAL）→ 前端「确认入库」→ /commit（原子抢占）→ 落库
 ```
 
-**子 Agent 名录**（`agent-service/src/agents/`），按实现方式分两类：
+**子 Agent 名录**（`agent-service/src/agents/`）。**要先分清一件事：Agent 类有 10 个，但「能被编排派发」的只有 4 个。**
+两份目录分开维护——`AGENT_CATALOG` 喂「这条消息该由谁直答」（单 Agent 路由 / 意图分类），
+`ORCHESTRATE_CATALOG` 只喂拆解（「这个任务该拆给哪几块零件」）。混用会出现「砍编排目录连带削弱直答」。
 
-- **执行型（确定性代码，全程不调 LLM）**：`recorder`(正则解析训练描述→暂存)、  
-  `analyst`(心率区间/TRIMP/渐进趋势计算)；
-- **知识库型（确定性知识 + 一次 LLM 组织回复）**：`clinician`(疼痛排查/康复动作知识库 + 就医红线)——  
-  核心是确定性知识库（覆盖膝盖 / 下背 / 圆肩 / 足底 4 个部位），真实模式下调 LLM 把命中的知识组织成自然语言；
-- **生成型（LLM + 受控注入）**：`searcher`(联网搜索 + 诚实降级)、`expert`(知识问答 + 用户基线注入)、  
-  `planner`(周报/计划综合，强制全量注入用户画像)、`memory`(长期记忆)、`scheduler`(日程提醒)、  
-  `writer`(文案写作)、`general`(兜底)；
+| 编排池（4） | 边界（按「信息来源 + 出口」切，互不重叠） | 实现方式 |
+| --- | --- | --- |
+| `analyst` | 用户**自己的数据**：取数 / 跨期对比 / 负荷 / 趋势 / 找原因 | 确定性代码，全程不调 LLM |
+| `searcher` | **外部世界**的信息：最新研究 / 赛事 / 方法 / 装备 | LLM + 联网，如实降级 |
+| `clinician` | **专业判断**：疼痛 / 体态诱因 + 居家康复动作 + 就医红线 | 确定性知识库（膝盖/下背/圆肩/足底 4 部位）+ 一次 LLM 组织语言 |
+| `planner` | **成品出口**：计划 / 周报 / 阶段总结 / 康复期调整 | LLM + 强制注入全量用户画像 |
+
+| 不进编排池（6） | 它的出口 |
+| --- | --- |
+| `recorder` / `scheduler` / `memory` | 单 Agent：数据操作与记忆意图 |
+| `expert` / `general` | 单 Agent：`coach` 直答（知识解释本来就是教练的活） |
+| `writer` | 并入 `planner`（成文是成品出口的一部分） |
+
+**为什么收敛**（2026-12 实测对照）：10 个角色里 `expert`/`coach`、`writer`/`planner`、`recorder`/`analyst` 职责互相覆盖，
+拆解要么「挑一个通才一步干完」、要么「全都派一遍」，多 Agent 于是退化成串行单 Agent。
+同一批 6 个复杂任务：**17 步 / 均值 2.8 → 14 步 / 均值 2.3**，`expert`（3 次）与 `writer`（1 次）归零；
+`clinician` 的伤病判断步保留（它带硬编码康复知识库与就医红线，不能靠 LLM 自由发挥替代）。
+被移出的 6 个角色能力没有丢，只是不再参与拆解。
+
 - 另有 `reviewer`(评审 Agent，PASS/ISSUES 协议) 供编排收口前复核——**评审三层加固**：
   ① 规则检查（`review_rules.py`，纯代码）把空产出/空串哨兵/降级文本/过短直接判不过，省掉一次 LLM 调用；
   ② 评审按**五维结构化清单**逐项给出 `[OK]`/`[NG]`，而不是开放式"看看行不行"；
@@ -87,8 +102,8 @@
 | 层         | 技术                                                                          |
 | --------- | --------------------------------------------------------------------------- |
 | 前端        | Vue 3 + Vite（设计令牌体系 · **深/浅双主题** + 4 模块工作台 + 自研 SVG 图表 + SSE EventSource；多 Agent 协作走内联时间轴） |
-| 网关        | Spring Boot 3（薄转发：/api/chat、/api/import-image、/api/orchestrate、/api/commit、/api/health） |
-| Agent 能力层 | Python + FastAPI 微服务 + **LangGraph StateGraph** 编排（plan → validate → dispatch → review → rewrite → synthesize）：10 个可派发子 Agent，另有 `reviewer` 评审节点与 `coach` 直答入口 |
+| 网关        | Spring Boot 3（薄转发：/api/chat、**/api/chat/stream(SSE 主路径)**、/api/import-image、/api/orchestrate、/api/commit、/api/health） |
+| Agent 能力层 | Python + FastAPI 微服务 + **LangGraph StateGraph** 编排（plan → validate → 分层 dispatch → review → rewrite → synthesize）：**编排池 4 个可派发子 Agent（analyst / searcher / clinician / planner）**，另有 `reviewer` 评审节点与 `coach` 直答入口；层内并行、层间串行 |
 | 记忆        | **SQLite 唯一真源（WAL 并发）** + 双存储（关于用户 / 助理笔记）+ **jieba + FTS5 混合召回** + 冻结快照注入；Markdown 仅作只读视图；画像面板支持**按稳定 id 逐条删除**（`POST /memory/forget` body {"id":N}，精确删，内容有包含关系的条目不会误删）+ Skill 三级渐进加载                 |
 | 数据引擎      | SportStore 确定性计算：周聚合 / 周环比（缺口如实标注）/ 日负荷 / ACWR 急慢性负荷比（伤病风险）                 |
 | LLM       | DeepSeek `deepseek-chat`（OpenAI 兼容接口，无 key 自动 mock 降级）                     |
@@ -102,28 +117,29 @@ sport-agent-fullstack/
 │   ├── pom.xml
 │   └── src/main/java/com/sportagent/
 │       ├── SportAgentApplication.java
-│       ├── controller/ChatController.java   # /api/chat /api/import-image /api/commit /api/orchestrate(SSE) /api/health
+│       ├── controller/ChatController.java   # /api/chat /api/chat/stream(SSE) /api/import-image /api/commit /api/orchestrate(SSE) /api/health
 │       └── orchestrator/Orchestrator.java   # SSE 薄转发：POST 8001/supervise?stream=1 → 读帧 → 透传前端
 ├── agent-service/      # Python Agent 微服务（编排大脑）
 │   ├── app.py          # FastAPI: /chat /supervise(JSON 或 ?stream=1 SSE) /commit /import-image /agent/{name} /route /plan(|/plans) /plan/* /memory /sessions /health
 │   ├── requirements.txt / requirements-dev.txt / requirements-ocr.txt
 │   ├── .env            # 含 LLM_API_KEY（已被根目录 .gitignore 排除，切勿提交）
 │   ├── data/           # 记忆与训练记录（自动生成）；暂存队列在 staged.db（SQLite，抗重启）
-│   ├── tests/          # pytest 274 条：解析 / 意图(LLM分类+规则兜底) / 编排图 / 评审规则 / 分析 / 计划(质量门+产出类型) / 技能 / 人格分层 / 存储 / 记忆删除接口 / 检索 / 暂存 / 落库防线 / 截图导入 / LLM 调用层 / 编排上下文 / HTTP 鉴权
+│   ├── tests/          # pytest 284 条：解析 / 意图(LLM分类+规则兜底) / 编排图 / 评审规则 / 分析 / 计划(质量门+产出类型) / 技能 / 人格分层 / 存储 / 记忆删除接口 / 检索 / 暂存 / 落库防线 / 截图导入 / LLM 调用层 / 编排上下文 / HTTP 鉴权
 │   ├── skills/         # 4 个可插拔教练技能（SKILL.md，按触发词动态挂载）——即 coach 的「补充知识层」
 │   ├── .venv/          # 项目专属虚拟环境（LangGraph 依赖，不入库）
 │   ├── _dump_prompt.py # 诊断工具：打印任意输入真正发给 LLM 的完整提示词（4 层拼装结果，排障/自查用）
 │   └── src/
-│       ├── graph.py             # LangGraph StateGraph 编排图：plan→validate→dispatch⇄→review→(rewrite)→synthesize
+│       ├── graph.py             # LangGraph StateGraph 编排图：plan→validate→按@sN分层→dispatch(层内并行)⇄→review→(rewrite)→synthesize
 │       ├── review_rules.py      # 评审第一层：规则检查（空/哨兵/降级/过短直接判不过，疑点提示不裁决）
 │       ├── intent.py            # 意图分类：LLM 结构化输出为主，原关键词规则 _needs_orchestration 为兜底
 │       ├── orchestrator.py      # SupervisorAgent 门面（对外契约 run(task, emit) 不变，内部委托 graph）
 │       ├── supervisor.py        # 单 Agent 关键词路由（健身域统一归 coach 直答）
 │       ├── sport_data.py        # SportStore：暂存队列（SQLite+WAL，抗重启）+ 周聚合/环比/日负荷/ACWR 确定性计算
+│       ├── sqlite_wal.py        # 两个 SQLite 库共用的「看门连接」：阻止 -wal 被并发 unlink 导致的只读竞态
 │       ├── plan_store.py        # 计划库：pending 两段确认 / 切换 / 删除
 │       ├── skill_loader.py      # Skill 三级渐进加载 + 蒸馏 / patch（注册表版本号驱动目录缓存热更新）
 │       ├── memory.py            # 双存储记忆：SQLite 唯一真源 + WAL + jieba/FTS5 混合召回（向量侧可选）
-│       └── agents/              # 10 个可派发子 Agent + reviewer + coach + 注册表 agent_catalog
+│       └── agents/              # 10 个 Agent 类 + reviewer + coach；目录分两份：AGENT_CATALOG（直答）/ ORCHESTRATE_CATALOG（编排池 4 个）
 │           ├── recorder_agent.py / analyst_agent.py / research_agent.py（类名 SearcherAgent）
 │           ├── posture_agent.py（类名 ClinicianAgent）/ expert_agent.py / planner_agent.py
 │           ├── memory_agent.py / scheduler_agent.py / writer_agent.py / general_agent.py
@@ -147,7 +163,7 @@ sport-agent-fullstack/
 │       ├── constants/agents.ts     # 子 Agent 中文名 + 职责 + 图标 + 色相
 │       ├── views/           # Chat / DashboardView / PlanView / MemoryView
 │       └── api/client.ts    # chat / health / importImage / orchestrate(EventSource) / commitRecords / plan / memory
-├── start-all.bat       # 一键启动三服务（各自独立窗口；项目根由 %~dp0 自推导，可移到任意位置/多副本共存；启动前清空代理变量防 TLS 被本机代理掐断；顶部内置 JDK/Node/Python 路径，运行时升级后需同步改）
+├── start-all.bat       # 一键启动三服务（各自独立窗口；项目根由 %~dp0 自推导，可移到任意位置/多副本共存；启动前清空代理变量防 TLS 被本机代理掐断；JDK 路径内置，Node 版本号从 versions\current 现读，升级不用改脚本）
 ├── AGENTS.md           # 项目规则：沟通语言 / 改动约束 / 测试要求 / 版本迭代
 ├── _token_check.py     # 诊断工具：子 Agent 上下文体量对照（全量记忆+20轮历史 vs 按需召回+关历史，打桩不触网）
 ├── docker-compose.yml  # 三服务编排（见下方「Docker 部署」说明，当前需补 Dockerfile）
@@ -205,7 +221,7 @@ Vite 默认绑 IPv6 `[::1]`，IPv4 的 127.0.0.1 连不上）。消息经 Vite �
 
 ## 一键启动（可选）
 
-项目根目录提供 `start-all.bat`，一次性拉起三个服务到各自独立窗口（JDK17 / Node / Python 路径已内置在脚本顶部，但**本机运行时版本会升级**——若某个窗口报"找不到命令/path"，按实际安装目录改脚本第 7 / 8 / 14 行的路径即可，例如 2026-11 实测 Node 从 `22.22.2-2` 升级到了 `22.22.2-6`）：
+项目根目录提供 `start-all.bat`，一次性拉起三个服务到各自独立窗口。JDK17 / Python 路径内置在脚本顶部；**Node 版本号不再写死**——脚本读 `%USERPROFILE%\.workbuddy\binaries\node\versions\current`（该文件只存版本号），读不到就退回 PATH 上的 `npm`，所以 WorkBuddy 升级 Node 不用改脚本（2026-12 实测 `22.22.2-6 → 22.23.4-6` 自动跟上）。
 
 ```bat
 start-all.bat
@@ -229,7 +245,7 @@ start-all.bat
 - **CORS**：旧版 `src/server.py`（休眠的 stdlib HTTP 入口）从 `*` 收紧为仅回显本机 Origin，并走同一 token 校验。
 - **异常脱敏**：Agent 内部异常只记服务端日志，客户端拿通用文案；旧版 `.env` 上传限制等回归见 `CHANGELOG.md`。
 
-## 测试（274 个用例，`pytest tests/` 全绿）
+## 测试（284 个用例，`pytest tests/` 全绿）
 
 ```bash
 cd agent-service
@@ -243,7 +259,7 @@ cd agent-service
 | --- | --- | --- |
 | 解析 | `test_parsers.py` | 文件导入（GPX / CSV / OCR 规则兜底） |
 | 意图 | `test_intent.py` | 目标检测、规则兜底判定、**LLM 分类（JSON 解析 / 垃圾输出回退 / 显式编排）**、coach 意图分流（「要点/技巧/怎么做」不被误判成查数据） |
-| 编排图 | `test_graph.py` | **事件序列契约（前端/网关依赖）**、逐步派发与失败继续、`@sN` 依赖校验（补引 / 清无效引用）、评审三层接线（规则短路 / 意见传到综合）、评审重写只做一次、兜底模板分档、**评审不可用 ≠ 评审通过**（降级/异常置位 `review_unavailable` 并在成品上如实标注）、**重写失败不丢评审意见**、坏产出（空/哨兵/降级）不直出 |
+| 编排图 | `test_graph.py` | **事件序列约束（前端/网关依赖）**：每步 start 早于自己的 done、评审在所有步骤之后、complete 收尾；**分层与并行**（无依赖同层 / 有 @ 引用分层 / 悬空与后向引用不自环 / 本层 start 全先于 done / Barrier 证明两步骤真同时跑）；逐步派发与失败继续、`@sN` 依赖校验（补引 / 清无效引用 / **交付物词不算依赖**）、评审三层接线、评审重写只做一次、兜底模板分档、**评审不可用 ≠ 评审通过**、**重写失败不丢评审意见**、坏产出不直出 |
 | 评审 | `test_review_rules.py` | 规则层判据边界（只有空 / 哨兵 / 降级 / 过短判 blocking，缺段落与数字无出处**只提示不裁决**）、`format_issues` 与评审闸门协议一致 |
 | 分析 | `test_analyze.py` | 心率区间 / 负荷 / 力量趋势 |
 | 计划 | `test_plan_store.py` · `test_plan_guard.py` · `test_planner_prompt.py` | 流转与并发、写入点质量门（拦降级文本）、planner 产出类型（周报 vs 计划）、**`plans.json` 原子写**（临时文件 + `os.replace`，不留半个 JSON、不留 tmp） |
@@ -262,11 +278,23 @@ cd agent-service
 LLM 调用不打真实 API（mock/打桩）。OCR 可选依赖见 `requirements-ocr.txt`。
 
 
-## 当前已验证（端到端全通 ✅，最近复核 2026-09-20）
+## 当前已验证（端到端全通 ✅，最近复核 2026-12-06）
 
-> 以下记录跨多次迭代累积：9/13 为旧流水线时期的双路径实测；9/16 起编排层迁 LangGraph、记忆/暂存迁 SQLite、评审三层加固、画像删除、records 原子抢占等改动见 [CHANGELOG.md](CHANGELOG.md) 与各轮回归测试（当前 274 passed）。**9/13 的秒数与事件条数对应旧实现，仅供历史参考，不代表当前版本的实测值。**
+> 以下记录跨多次迭代累积：9/13 为旧流水线时期的双路径实测；9/16 起编排层迁 LangGraph、记忆/暂存迁 SQLite、评审三层加固、画像删除、records 原子抢占等改动见 [CHANGELOG.md](CHANGELOG.md) 与各轮回归测试（当前 284 passed）。**9/13 的秒数与事件条数对应旧实现，仅供历史参考，不代表当前版本的实测值。**
 
 完整链路已实测跑通，三服务均 LISTENING（8001 / 8080 / 5173）：
+
+**最新一轮实测（2026-12-06，真实 LLM，SSE 主路径）**
+- ✅ **并行派发生效**：「对比上个月和这个月的跑步数据」拆成 `[analyst, analyst]`，两个步骤**落同一层**——
+  事件流里两条 `agent_start` 紧挨着先发出去，之后才是两条 `agent_done`；经 Java 网关
+  `/api/chat/stream` 透传同样成立（前端时间线上两个节点**同时亮起**）。单次 10.2s
+  （拆解 1.0s → 两步 0.01s → 评审 3.2s → 综合收口）。
+- ✅ **分层确实生效但收益有限**（诚实记录）：「备战半马，查方法并排 8 周计划」仍拆成 3 层串行，31.4s
+  （拆解 4.9s / searcher 5.5s / planner 9.3s / 评审 4.2s / **重写 7.4s**）。能并行的恰好都是不调 LLM 的
+  快步骤，真正耗时的 planner/searcher 在计划里几乎总有真依赖；**评审不过触发的一次重写就占 24% 时长**。
+- ✅ **角色池收敛对照**：同一批 6 个复杂任务 17 步 → 14 步，`expert`/`writer` 不再被派。
+- ✅ **SQLite 竞态修复**：8 线程 × 10 条并发暂存，修前 8 轮里 2 轮抛 `readonly database`，修后 0 轮；
+  `pytest tests/` **284 passed 连跑 3 次稳定**（修前 5 次里 4 次红，且每次红的用例还不一样）。
 
 **双路径实测（2026-09-13，旧流水线时期，真实 LLM，6/6）**
 - ✅ coach 直答：「怎么练胸」6.2s /「我膝盖疼还能跑吗」4.8s（命中 `posture_relief`）
@@ -321,6 +349,14 @@ LLM 调用不打真实 API（mock/打桩）。OCR 可选依赖见 `requirements-
   `膝盖`/`膝关节` 这类同义词字面不重合仍召不回
 - 子 Agent 的语义质量（答非所问/数据编错）尚无自动化评测，靠主 Agent 综合阶段人工兜底
 - 意图路由准确率尚未标注评测（计划：50 条真实消息跑混淆矩阵）
+- **角色池收敛只有 6 个任务的对照样本**（17 步 → 14 步），没有离线评估集；换一批题结论可能不同，
+  目前只能说「冗余角色不再被派」，不能说「拆解质量整体更好」
+- **分层并行的收益面比预期窄**：能并行的恰好是 `analyst` 这类不调 LLM 的快步骤；真正耗时的
+  `planner`/`searcher` 在计划里几乎总有真依赖，所以省下的是「秒」级而不是「十秒」级
+- **评审不过触发的一次重写约占单次编排 24% 时长**（31.4s 里 7.4s），尚未做「重写前先判断规则层阻滞项
+  是否误报」；直接关评审会削弱质量门，所以暂时留原状
+- `CHANGELOG.md` **尚未同步 2026-12 这批改动**（角色池收敛 / 分层并行 / SQLite 竞态修复），
+  本文「更新记录」表已补，详细脉络待补
 
 
 ## 接口契约
@@ -331,6 +367,17 @@ LLM 调用不打真实 API（mock/打桩）。OCR 可选依赖见 `requirements-
                                             {agent, output, metadata} → 原路返回前端
 ```
 
+**主对话链路（SSE，2026-12 起为主路径）**
+```
+前端 → GET /api/chat/stream?message=... → Spring Boot(SseEmitter，300s 超时)
+        → POST http://localhost:8001/chat?stream=1 {message}
+        → 事件帧边产生边推：start / plan / agent_start / agent_done|agent_error / complete
+          （编排时还有 review、rewrite（带 id + rewrite 标记）、pending_commit）
+        → Java 逐帧透传 → 前端 EventSource 边收边渲染
+        ⚠️ 前端只在 onerror 时 close()：complete 之后还有 pending_commit，
+           在 complete 时就关流会把待确认回执吞掉
+```
+
 前端 → POST /api/import-image (multipart 图片) → Spring Boot → POST http://localhost:8001/import-image {image:base64, mime}
                                                               ↓
                               OCR 本地读字（不上传图片）→ LLM 解析 → 进暂存区（staged）→ 确认后 /commit 落库
@@ -339,7 +386,7 @@ LLM 调用不打真实 API（mock/打桩）。OCR 可选依赖见 `requirements-
 ```
 前端 → GET /api/orchestrate?message=... → Spring Boot(Orchestrator 薄转发)
         → POST http://localhost:8001/supervise?stream=1 {message}
-        → SupervisorAgent: start → plan(steps) → 逐节点 agent_start/agent_done|agent_error
+        → SupervisorAgent: start → plan(steps) → 逐层 agent_start / agent_done|agent_error（层内并行）
           → complete(output, final) → [若暂存] pending_commit(count, records)
         → Java 逐帧透传 → 前端 EventSource 订阅 → 看板实时刷新 → complete 渲染最终输出
 ```
@@ -384,6 +431,10 @@ agent-service 还提供：
 
 | 日期 | 版本 / 主题 | 类型 | 测试数 |
 |------|------------|------|--------|
+| 2026-12-06 | SQLite 只读竞态修复（-wal 被并发 unlink）：记忆库/暂存库挂「看门连接」 | `Fixed` | 274 → **284** |
+| 2026-12-06 | **dispatch 分层并行**（层内并行 / 层间串行）+ 事件契约由「固定顺序」改为「约束式」 | `Changed` | 同上 |
+| 2026-12-06 | 编排角色池收敛 10 → 4（两份 catalog 分开）+ 依赖判定去假阳性（交付物词不再算依赖） | `Changed` `Fixed` | 同上 |
+| 2026-12-04 | 主路径改真 SSE（`/api/chat/stream`，去掉 90ms 假回放）+ 时间线重写可见 | `Changed` `Fixed` | — |
 | 2026-09-20 | records 直提路径补原子抢占 + 画像按稳定 id 精确删除 | `Fixed` `Security` | 265 → **274** |
 | 2026-09-17 | 画像面板支持用户自主逐条删除（`POST /memory/forget`） | `Added` | 256 → 265 |
 | 2026-09-17 | 正常提问不再被塞进固定模板（修意图兜底四处叠加问题） | `Fixed` | 250 → 256 |
@@ -397,7 +448,7 @@ agent-service 还提供：
 | 2026-08-13 | 多 Agent 体系重设：硬编码流水线 → 主-从分发 | `Changed` | 架构级重构 |
 | 2026-08-12 之前 | Vue3 + Spring Boot 3 + Python FastAPI 全栈搭建 | `Added` | 项目起点 |
 
-**测试数演进主线**：`104 → 127 → 147 → 168 → 182 → 197 → 223 → 250 → 256 → 265 → 274`（每一跳都对应上表某轮的新增回归用例）。
+**测试数演进主线**：`104 → 127 → 147 → 168 → 182 → 197 → 223 → 250 → 256 → 265 → 274 → 280 → 283 → 284`（每一跳都对应上表某轮的新增回归用例）。
 
 ## 演进路线
 
