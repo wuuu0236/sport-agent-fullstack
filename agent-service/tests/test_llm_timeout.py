@@ -70,26 +70,17 @@ class TestTimeoutPassthrough:
         llm.chat([{"role": "user", "content": "hi"}], timeout=15)
         assert seen["timeout"] == 15
 
-    def test_plan_step_uses_15s(self, real_mode, monkeypatch):
-        """拆解：只是吐一段 JSON，不该吃默认 60s。"""
+    def test_coach_node_uses_30s_timeout(self, real_mode, monkeypatch):
+        """新轻量三 Agent 图的主循环调用必须显式传 30s 超时，不吃默认 60s（防 SSE 被中间层掐断）。"""
         from src import graph
-        captured = _capture_llm(monkeypatch, graph)
-        graph._GraphBackend().plan("帮我生成周报")
-        assert captured.get("timeout") == 15
+        captured = {}
 
-    def test_synthesize_uses_30s(self, real_mode, iso_memory, monkeypatch):
-        """综合：读全部子 Agent 产出、输出最长，给 30s，但仍短于默认 60s。
+        def fake_chat_with_tools(messages, **kw):
+            captured.update(kw)
+            return {"content": "ok", "tool_calls": [], "degraded": False, "mock": False}
 
-        构造「两个非 planner 步骤」让它走到综合的 LLM 分支（单步 / 末尾是 planner
-        都会提前 return，不调 LLM）。
-        """
-        from src import graph
-        captured = _capture_llm(monkeypatch, graph)
-        plan = [{"id": "s1", "agent": "searcher", "input": "查资料"},
-                {"id": "s2", "agent": "analyst", "input": "算数据"}]
-        results = {"s1": {"agent": "searcher", "output": "查到 3 篇"},
-                   "s2": {"agent": "analyst", "output": "配速 5'30"}}
-        graph._GraphBackend().synthesize("帮我生成周报", plan, results)
+        monkeypatch.setattr(graph.llm, "chat_with_tools", fake_chat_with_tools)
+        graph.GraphBackend().call_coach([{"role": "user", "content": "帮我生成周报"}], tools=[])
         assert captured.get("timeout") == 30
 
 
