@@ -139,9 +139,11 @@ def match_skills_for(message: str, agent_name: str):
     门控规则（2026-09-07）：
     1. 技能未声明主理 agent（如用户蒸馏的技能）→ 对所有 Agent 开放；
     2. 声明了且与本步 Agent 同名 → 注入；
-    3. **coach 例外吸收 clinician / expert 类技能**——f7559d6 之后健身域统一由
+    3. **coach 例外吸收 clinician 类技能**——f7559d6 之后健身域统一由
        coach 直答（含伤痛），若按同名规则过滤，伤痛回答会丢掉 posture_relief 的
        康复动作与就医红线，这是不可接受的回归，故给 coach 开这个白名单。
+       （原白名单还有 expert，2026-12 expert Agent 已删除；知识类技能应标 coach
+       或不声明 owner，这样对所有 Agent 开放。）
     """
     hits = match_skills(message)
     picked = []
@@ -149,7 +151,7 @@ def match_skills_for(message: str, agent_name: str):
         owner = (s.get("agent") or "").strip()
         if not owner or owner == agent_name:
             picked.append(s)
-        elif agent_name == "coach" and owner in ("clinician", "expert"):
+        elif agent_name == "coach" and owner == "clinician":
             picked.append(s)
     return picked
 

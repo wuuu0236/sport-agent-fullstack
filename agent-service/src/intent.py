@@ -4,7 +4,7 @@
 范围」「数据驱动计划」三类魔法词才会升级多 Agent 编排。后果是典型复杂任务被当成
 单点问答硬答，例如：
 
-    膝盖疼，分析是不是深蹲姿势问题，给康复方案   → 本该 clinician+expert+planner
+    膝盖疼，分析是不是深蹲姿势问题，给康复方案   → 本该 clinician+analyst+planner
     对比上个月和这个月的跑步数据                 → 本该 analyst×2 + 综合
     备战半马，查最新方法，结合我的水平排 8 周计划  → 本该 searcher+analyst+planner
 

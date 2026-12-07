@@ -57,29 +57,11 @@ export const AGENTS: Record<string, AgentMeta> = {
     hue: '#ff5f56',
     icon: svg('<path d="M12 4.5v15M4.5 12h15"/>'),
   },
-  expert: {
-    label: '运动科学',
-    role: '运动生理与营养专业视角',
-    hue: '#f0b23c',
-    icon: svg('<path d="M6 3.5h9l4 4v13H6z"/><path d="M14.5 3.5V8H19"/><path d="M9 12.5h6M9 16h4"/>'),
-  },
-  writer: {
-    label: '润色',
-    role: '把结果整理成易读成稿',
-    hue: '#c08bff',
-    icon: svg('<path d="M4.5 19.5 5.6 15 15.8 4.8a2 2 0 0 1 2.8 2.8L8.4 18.4z"/><path d="M14.2 6.4l3.4 3.4"/>'),
-  },
   memory: {
     label: '记忆',
     role: '读写 USER / MEMORY 长期记忆',
     hue: '#a9b4c4',
     icon: svg('<path d="M12 3.5 13.9 9.3 19.6 11l-5.7 1.7L12 18.5l-1.9-5.8L4.4 11l5.7-1.7z"/>'),
-  },
-  scheduler: {
-    label: '日程',
-    role: '安排推送与训练提醒',
-    hue: '#5ea3ff',
-    icon: svg('<circle cx="12" cy="12" r="8"/><path d="M12 7.6V12l3 2"/>'),
   },
   reviewer: {
     label: '评审',

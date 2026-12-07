@@ -15,7 +15,7 @@ import java.util.function.Consumer;
  *
  * 真正的多 Agent 机制在 Python agent-service 的 SupervisorAgent（主-从分发）：
  * 主 Agent 用 LLM 拆解任务 → 显式派发给子 Agent（recorder/analyst/searcher/
- * clinician/expert/planner/...）→ 回收摘要 → 综合成最终回答。
+ * clinician/planner/...）→ 回收摘要 → 综合成最终回答。
  *
  * 本类只做一件事：把前端的编排请求转发给 /supervise（SSE 事件流），
  * 把 Python 逐事件推送的 start/plan/agent_start/agent_done/agent_error/

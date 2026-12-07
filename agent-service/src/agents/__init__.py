@@ -2,22 +2,25 @@
 
 按「能力 + 工具权限」切分（对齐 Claude Code 的 .claude/agents 思路）：
 每个子 Agent 只管一件事，Supervisor 用 LLM 决定派谁 + 用代码执行。
-coach 已拆成 recorder（记录）/ analyst（分析）/ expert（知识）；
+coach 已拆成 recorder（记录）/ analyst（分析）；
 research→searcher；posture→clinician；memory 同时注册 memorist 别名。
 
-旧名保留为同一实例的别名键（memory/scheduler/research/posture），
+2026-12 精简：**只有一段 system_prompt 的「壳」不做独立 Agent**。
+删掉 expert（知识解释）/ writer（成文）/ scheduler（日程）三个——
+前者职责本就归 coach 直答，中者并入 planner，后者从未实现任何调度写入。
+判据：一个角色值不值一条，看它有没有别人替代不了的数据或工具；
+只有 prompt 差异的，那是 prompt 变体，不是 agent。
+
+旧名保留为同一实例的别名键（memorist/research/posture），
 server.py / demo.py 等旧调用点无需改动。
 """
 from .memory_agent import MemoryAgent
-from .scheduler_agent import SchedulerAgent
 from .coach_agent import CoachAgent          # 兼容旧 import（server.py 用 _user_max_hr）
 from .posture_agent import ClinicianAgent
 from .research_agent import SearcherAgent
-from .writer_agent import WriterAgent
 from .general_agent import GeneralAgent
 from .recorder_agent import RecorderAgent
 from .analyst_agent import AnalystAgent
-from .expert_agent import ExpertAgent
 from .planner_agent import PlannerAgent
 from .reviewer_agent import ReviewerAgent
 
@@ -29,12 +32,9 @@ _AGENTS = {
         AnalystAgent(),
         SearcherAgent(),
         ClinicianAgent(),
-        ExpertAgent(),
         PlannerAgent(),
         MemoryAgent(),          # name = memory
-        SchedulerAgent(),
-        WriterAgent(),
-        GeneralAgent(),
+        GeneralAgent(),         # 兜底：问候 / 闲聊 / 未命中专业角色
         ReviewerAgent(),        # name = reviewer（对弈式评审，见 orchestrator）
     ]
 }
@@ -55,19 +55,20 @@ AGENT_CATALOG = [
 
 # ---------------------------------------------------------------- 编排角色池
 # 与 AGENT_CATALOG **分开维护**，因为两者回答的不是同一个问题：
-#   · AGENT_CATALOG        「这条消息该由谁直答」——需要全量（recorder/memory/scheduler 都在那边出口）
+#   · AGENT_CATALOG        「这条消息该由谁直答」——需要全量（recorder/memory 在那边出口）
 #   · ORCHESTRATE_CATALOG  「这个复杂任务该拆给哪几种专家」——越少越准
 # 早先两者共用一份目录，后果是拆解要在 10 个高度重叠的角色里选：expert 与 coach、
 # writer 与 planner、recorder 与 analyst 的职责互相覆盖，模型倾向「都派一遍」或
 # 「挑一个通才」，多 Agent 于是退化成串行的单 Agent（实测 17 步里 recorder/scheduler/
 # general 被派 0 次，而 expert/writer 的活 coach/planner 本来就能干）。
+# 那次观测里被派 0 次的三个角色，2026-12 已全部处理：scheduler 删除（从未实现）、
+# expert 删除（知识解释归 coach）、recorder 保留（它要写库，analyst 替代不了）。
 #
 # 收敛依据是**信息来源 + 出口**，四个角色边界互不重叠：
 #   内部数据 → analyst   外部资料 → searcher   专业判断 → clinician   成品出口 → planner
-# 移出编排池的 6 个角色都还有直答出口，能力没有丢，只是不再参与拆解：
-#   recorder / scheduler / memory → 单 Agent data_operation 与记忆意图
-#   expert / general               → coach 直答（知识解释本来就是教练的活）
-#   writer                         → 并入 planner（成文是成品出口的一部分）
+# 移出编排池的 3 个角色都还有直答出口，能力没有丢，只是不再参与拆解：
+#   recorder / memory → 单 Agent data_operation 与记忆意图
+#   general           → 兜底（问候 / 闲聊 / 未命中专业角色）
 ORCHESTRATE_ROLES = ("analyst", "searcher", "clinician", "planner")
 
 # 拆解卡片。`when` = 什么时候派它；`not_for` = **别拿它干什么**。

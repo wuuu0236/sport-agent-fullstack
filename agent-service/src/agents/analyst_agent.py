@@ -54,7 +54,7 @@ class AnalystAgent(BaseAgent):
         )
         if data_term and "概念" not in user_msg and "是什么" not in user_msg:
             return _run_report()
-        # 都不是明确的分析请求 → 交给知识问答（expert）语义由 Supervisor 路由，这里给引导
+        # 都不是明确的分析请求 → 交给知识问答（coach）语义由 Supervisor 路由，这里给引导
         return (f"🔍 分析师需要明确的查询，例如：『分析我的跑步』『深蹲进步了吗』"
                 f"『我的心率区间怎么样』。\n（收到：{user_msg}）")
 

@@ -2,7 +2,8 @@
 
 注意：真正的多 Agent 主从分发在 orchestrator.py 的 SupervisorAgent（/supervise）。
 这里保留的是「一条消息 → 一个 Agent」的快速路由，供普通问答使用。
-路由结果用新体系 agent 名（recorder/analyst/searcher/clinician/expert/planner/...）。
+路由结果用新体系 agent 名（recorder/analyst/searcher/clinician/planner/memory/general）。
+2026-12 起 expert / writer / scheduler 已删除，原先归它们的请求落到 coach 或 general。
 """
 from . import config, llm
 from .agents import get_agent, get_all_agents, agent_catalog
@@ -48,12 +49,13 @@ def _keyword_route(msg: str) -> str:
     健身域（跑步/减脂/增肌/练部位/动作/饮食/心率/伤痛康复/训练计划/概念）
     全部归 coach（谭成义唯一直答教练）。searcher 仅留「新闻/赛事/最新资料」等
     纯信息检索；planner 仅用于「周报」这类汇报表；其余健身意图一律 coach。
+
+    已被删除的角色不再有分支：概念解释（原 expert）与写作（原 writer）落到
+    general 兜底，日程提醒（原 scheduler）不再被识别——它从未实现过调度写入。
     """
-    # 元动作优先：记忆 / 日程
+    # 元动作优先：记忆
     if any(k in msg for k in ("记得", "记住", "回忆", "我的偏好", "别忘了", "记下", "记着")):
         return "memory"
-    if any(k in msg for k in ("提醒", "日程", "待办", "几点", "闹钟", "简报")):
-        return "scheduler"
     # 记录训练（先于教练：『记一次5km』vs『今天怎么练胸』）
     has_record = any(k in msg for k in ("记一次", "记录", "保存", "入库", "添加"))
     is_strength_fmt = ("组" in msg and "次" in msg and "kg" in msg)
@@ -65,7 +67,11 @@ def _keyword_route(msg: str) -> str:
                               "马拉松比赛", "比赛", "最新赛事", "消息")):
         return "searcher"
     # ---------- 健身域：谭成义唯一直答教练（覆盖一切训练/身体问题）----------
-    if any(k in msg for k in (
+    # 用 lower() 比较：词表里的英文项（km / hiit / zone / rpe / trimp）全小写，
+    # 用户写「Zone2」「HIIT」「RPE 8」时必须能命中——否则概念类问题会掉到 general，
+    # 而 expert 删除后 general 已没有运动科学语境（2026-12 实测回归点）。
+    low = msg.lower()
+    if any(k in low for k in (
             # 有氧 / 跑步
             "跑步", "跑", "公里", "km", "配速", "有氧", "hiit", "爬坡",
             # 部位 / 动作
@@ -90,14 +96,7 @@ def _keyword_route(msg: str) -> str:
             "拉伸", "热身", "休息", "恢复",
     )):
         return "coach"
-    # 概念解释（非健身常识类，健身概念已归 coach）
-    if any(k in msg for k in ("是什么", "什么意思", "解释", "怎么理解", "含义",
-                              "区别", "为什么", "怎么算", "科普", "讲讲")):
-        return "expert"
     # 周报（汇报表，保留多步编排；训练计划已归 coach）
     if "周报" in msg:
         return "planner"
-    # 写作
-    if any(k in msg for k in ("写", "总结", "润色", "改", "文案", "起草")):
-        return "writer"
     return "general"
