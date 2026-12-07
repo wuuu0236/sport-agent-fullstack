@@ -1,7 +1,7 @@
 """sport-agent-service: 把现有 Python Agent 能力暴露为 HTTP 微服务。
 
-复用 sport-agent-mvp 的 src 包（coach / posture / research / writer / memory / scheduler / general），
-零改动迁移。Spring Boot 编排层通过本服务调度各 Agent。
+复用 sport-agent-mvp 的 src 包（coach / clinician / searcher / recorder / analyst /
+planner / memory / general），零改动迁移。Spring Boot 编排层通过本服务调度各 Agent。
 
 端点：
   GET  /health           健康检查（返回 mock 状态与模型名）
@@ -221,36 +221,56 @@ def _chat_dispatch(req: ChatReq, emit) -> dict:
         return done("plan_manager", out)
 
 
-    # 自动升级：复杂任务自动走多 Agent 主从编排，普通问答 / 记录仍走单 Agent 路由。
-    # 判定改为 LLM 结构化分类（src/intent.classify）——原关键词规则要求「周报 /
-    # 总结+时间范围 / 数据驱动计划」三类魔法词才编排，导致「膝盖疼，分析是不是深蹲
-    # 姿势问题，给康复方案」「对比上个月和这个月的跑步数据」这类多专长任务被当成
-    # 单点问答硬答。规则仍作为 mock 模式与分类失败时的兜底。
-    decision = intent.classify(req.message)
-    if decision["kind"] == ORCHESTRATE:
+    # 主路径收敛（2026-12）：
+    # · 真实模式（已配 LLM_API_KEY）：直接进入统一轻量三 Agent 协作图（Coach ⇄ Tools →
+    #   Planner → 条件 Reviewer），省掉前置 intent.classify 与关键词路由两道多余关卡。
+    #   简单问答在图内 1 次 Coach 直出（不发 agent_start，前端不建时间轴）；
+    #   涉及查数 / 康复 / 计划 / 过载时自动并行调工具并按需进入 Planner + Reviewer。
+    # · 离线 mock 模式：保留零依赖关键词规则与单 Agent 路由，确保无 key 也能跑通演示。
+    use_graph = not config.CONFIG.mock_mode
+    decision = {"kind": ORCHESTRATE, "reason": "统一三 Agent 协作图", "suggested_agents": [],
+                "via": "graph"}
+    if not use_graph:
+        decision = intent.classify(req.message)
+        use_graph = (decision["kind"] == ORCHESTRATE)
+
+    if use_graph:
         events: list = []
+
         def _emit(e):
             events.append(e)   # 供 _summarize_events 与非流式返回 events
             emit(e)            # 同步推给调用方：SSE 下就是实时帧
+
         sv = SupervisorAgent()
         final = sv.run(req.message, emit=_emit)
+        has_steps = any(
+            e.get("type") in ("agent_start", "agent_done", "agent_error")
+            for e in events
+        )
         # 中间产出先入 session（一条摘要），再写最终成品——顺序反映真实发生次序。
         mid = _summarize_events(events)
         if mid:
             memory.append_session("assistant", mid)
         memory.append_session("assistant", final)
-        # 编排路径此前 metadata 恒为 {}，看不到子 Agent 到底吃到了哪些技能；
-        # 技能注入修好后一并把命中情况回传，便于自查（与单 Agent 路径口径一致）。
-        # intent 一并回传：分类是「为什么这次走了编排」的唯一依据，排障时不必猜。
-        return {"agent": "supervisor", "output": final, "events": events,
-                "mode": "orchestrated",
-                "metadata": {"used_skills": list(sv.used_skills.keys()),
-                             "skill_hits": sv.used_skills,
-                             "intent": decision}}
+        complete_ev = next((e for e in reversed(events) if e.get("type") == "complete"), None)
+        author = (complete_ev or {}).get("agent") or ("supervisor" if has_steps else "coach")
+        resp = {
+            "agent": author,
+            "output": final,
+            "mode": "orchestrated" if has_steps else "direct",
+            "metadata": {
+                "used_skills": list(sv.used_skills.keys()),
+                "skill_hits": sv.used_skills,
+                "intent": decision,
+            },
+        }
+        if has_steps:
+            resp["events"] = events
+        return resp
     name = route(req.message)
     agent = get_agent(name)
     # 技能注入带主理 Agent 门控：只给本 Agent 该吃的 SOP（避免解析 SOP 串进教练分析）；
-    # coach 例外吸收 clinician/expert 技能，保证伤痛回答不丢康复与就医红线。
+    # coach 例外吸收 clinician 技能，保证伤痛回答不丢康复与就医红线。
     skills = match_skills_for(req.message, agent.name)
     ctx = {"skills": skills}
     if req.context:
@@ -473,9 +493,9 @@ def import_image(req: ImportReq):
 
 @app.post("/supervise")
 def supervise(req: ChatReq, stream: int = 0):
-    """多 Agent 主从编排：主 Agent(Supervisor) 拆解→派发→回收→综合。
+    """深度分析模式（强制走完整三 Agent 协作 + 独立安全评审）。
 
-    stream=1 → SSE 事件流（前端看板实时显示每个子 Agent 状态）；
+    stream=1 → SSE 事件流（前端看板实时显示工具/编排/评审状态）；
     默认 → 一次性 JSON（含 events 数组，便于测试/非 SSE 客户端）。
     """
     if stream:
@@ -486,7 +506,7 @@ def supervise(req: ChatReq, stream: int = 0):
     def emit(e):
         events.append(e)
 
-    final = SupervisorAgent().run(req.message, emit=emit)
+    final = SupervisorAgent().run(req.message, emit=emit, force_deep=True)
     return {"agent": "supervisor", "output": final, "events": events}
 
 
@@ -618,7 +638,7 @@ def _supervise_stream(task: str):
 
     def worker():
         try:
-            SupervisorAgent().run(task, emit=emit)
+            SupervisorAgent().run(task, emit=emit, force_deep=True)
         except Exception as e:  # noqa: BLE001
             # 编排异常必须以 error 事件收尾，否则前端收到的流会静默截断，
             # 看起来像「正常结束但什么都没发生」。
