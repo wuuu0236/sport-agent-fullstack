@@ -3,10 +3,10 @@
 个人体育训练助理的**全栈多智能体**版本。在原有 Python 零依赖 MVP（`sport-agent-mvp`）基础上，  
 升级为产品级混合栈：**Spring Boot 做网关层，Python(FastAPI) 做 Agent 能力微服务（含主-从多 Agent 编排），Vue 做前端**。
 
-> 设计核心：**分级响应**——健身域问题统一由谭成义人格教练单 Agent 直答（多数请求单次调用完成），  
-> 多源汇合任务（周报 / 阶段总结 / 数据驱动计划）才升级多 Agent 编排：主 Agent（Supervisor）把任务拆解后显式派发给  
-> 各子 Agent 隔离执行，只回收摘要。**「拆解是模型的判断，派发/验收是代码的门控」**，  
-> 杜绝模型答跑偏还把结果硬塞给用户。
+> 设计核心：**「工具归工具，Agent 归 Agent」的轻量三 Agent 协作图**（2026-12 重构）——
+> 确定性查库、周聚合/ACWR 计算、力量趋势、康复红线表、联网检索、暂存写库全部收口为 **原生并行 Tool Calling**（`src/tools.py`）；
+> 只保留 **3 个职责正交的真 Agent**：**Coach**（谭成义人格主教练 + 工具调度）、**Planner**（周期课表/周报专家，以 Agent-as-Tool 无损承接数据）、**Reviewer**（跨模型独立安全评审）。
+> 普通问答/查数据走快路径直出（0 评审延迟税）；涉及计划/周报、伤痛康复、ACWR 过载（>1.3）或前端开启「深度分析」时，由确定性代码条件边强制触发安全评审。
 
 > 📌 **文档导航**：本文件只讲**当前状态**（架构 / 功能 / 快速开始 / 验证）。按时间倒序的**完整版本迭代记录**见 [CHANGELOG.md](CHANGELOG.md)，文末「更新记录」一节给出最近版本摘要。面试讲法与追问应答见 `面试要点.md`。
 
@@ -39,30 +39,34 @@
 7. **优雅降级**——无 LLM key 时自动 mock，三服务依旧跑通；LLM 拆解失败回退代码模板计划，永不空转。
 
 
-## 多 Agent 协作机制（主-从分发）
+## 多 Agent 协作机制（轻量三 Agent 协作图）
 
 ```
-两条发送路径（都由用户在输入框触发）：
-  A) 普通发送 → useAgentChat.send() → EventSource 订阅 /api/chat/stream（**真 SSE，边跑边推**）
-     ——主路径。编排走到哪一步，看板就刷到哪一步；接口同时保留非流式 JSON 形态（`POST /api/chat`）供脚本/测试用
-  B) 手动点「多 Agent 编排」→ orchestrateNow() → EventSource 订阅 /api/orchestrate(SSE)
-     ——同一条后端管线的显式入口（`/supervise?stream=1`），用来绕过意图分类强制走编排
+两条入口（前端输入框统一由「深度分析」胶囊开关切换）：
+  A) 默认自动模式 → EventSource 订阅 /api/chat/stream（真 SSE，边跑边推）
+     ——真实模式下直进统一三 Agent 协作图（省掉前置 intent 分类与多层关键词路由）；
+       简单问答 1 次 Coach 直出（前端不建空卡片）；查数/搜资料并行调工具；涉高风险自动进评审
+  B) 点亮「深度分析」→ EventSource 订阅 /api/orchestrate（SSE，后端 /supervise?stream=1，force_deep=True）
+     ——显式兜底与演示开关：强制拉满数据核实 → Planner 编排 → Reviewer 安全评审全链路
 
-  走不走编排由后端 src/intent.py 的 LLM 分类决定（与前端选哪条发送路径无关）
-  ↓ Java 网关 :8080 —— Orchestrator 薄转发：A 路径 POST 8001/chat?stream=1、B 路径 POST 8001/supervise?stream=1，读帧重组后原样透传
-  ↓ Python 主 Agent :8001 —— LangGraph StateGraph（src/graph.py）
-      start → plan(LLM 拆解→JSON steps；失败→按任务类型分档的代码兜底)
-           → validate(依赖校验：@sN 漏引自动补、无效引用清除；随后**按 @sN 引用分层**)
-           → dispatch ⇄ dispatch（**一层一轮**：本层所有 start 先发出去 → 层内并行执行 → 按完成顺序发 done）
-           → review(规则检查先短路 → 放行后一次带结构化清单的 LLM 评审；配 REVIEW_MODEL 则换模型做这次评审) ──ISSUES 且被评节点是 planner──→ rewrite(仅重写一次) → synthesize
-           → synthesize(单步/最后成功步是 planner 且产出**可交付**（非空、非哨兵、非降级文案）才直接用；否则主 Agent 亲自 LLM 综合)
-           → complete(output, final) → 若有暂存 → pending_commit(count, records)
-  ↓ 子 Agent 独立执行 —— 上下文隔离（技能按主理 Agent 门控注入 `match_skills_for`：未声明 owner 全开放 / 同名才注入 / coach 例外吸收 clinician、expert；无对话历史 / 记忆按需召回 Top5；
-     planner 例外：强制全量注入用户画像，防伤病限制被语义召回漏掉），只交产出字符串
-  ↓ 数据层 —— recorder 解析 → 暂存队列（SQLite，WAL）→ 前端「确认入库」→ /commit（原子抢占）→ 落库
+  ↓ Java 网关 :8080 —— Orchestrator 薄转发：原样透传 Python SSE 事件帧
+  ↓ Python 协作图 :8001 —— LangGraph StateGraph（src/graph.py）
+      START → coach（谭成义人格 + 按需 Skill + 原生并行 Tool Calling）
+               ├─ 有 tool_calls → tools（层内并发执行，含 Agent-as-Tool: delegate_to_planner）
+               │                    ├─ 若 Planner 已产完整成品 → 直进 review（省掉一次复述 LLM 调用）
+               │                    └─ 否则回到 coach 继续推理
+               └─ 出稿 → 条件安全门控 should_review：
+                    · 走了 Planner / 涉伤痛 / ACWR>1.3 / 深度模式 → review（0ms 规则门控 + 跨模型 5 维清单）
+                        └─ ISSUES → rewrite（仅重写 1 次，失败则把评审意见附进成品）→ finish
+                    · 低风险问答 / 纯数据查询 → 直接 finish（省 4~11s 延迟）
+      finish → complete(agent, output, final) → 若暂存区非空 → pending_commit(count, records) → END
+  ↓ 强类型工具箱（src/tools.py，8 个标准 Tool）：
+      query_runs(start_date, end_date) · get_load_metrics(weeks) · get_strength_trend(exercise_name)
+      lookup_rehab_protocol(body_part) · web_search(query) · stage_workout_log(...)
+      manage_memory(action, content) · delegate_to_planner(task, deliverable_type, context_summary)
 ```
 
-**子 Agent 名录**（`agent-service/src/agents/`）。**要先分清一件事：Agent 类有 10 个，但「能被编排派发」的只有 4 个。**
+**子 Agent 名录**（`agent-service/src/agents/`）。**要先分清两件事：能直答的有 7 个，但「能被编排派发」的只有 4 个。**
 两份目录分开维护——`AGENT_CATALOG` 喂「这条消息该由谁直答」（单 Agent 路由 / 意图分类），
 `ORCHESTRATE_CATALOG` 只喂拆解（「这个任务该拆给哪几块零件」）。混用会出现「砍编排目录连带削弱直答」。
 
@@ -73,17 +77,21 @@
 | `clinician` | **专业判断**：疼痛 / 体态诱因 + 居家康复动作 + 就医红线 | 确定性知识库（膝盖/下背/圆肩/足底 4 部位）+ 一次 LLM 组织语言 |
 | `planner` | **成品出口**：计划 / 周报 / 阶段总结 / 康复期调整 | LLM + 强制注入全量用户画像 |
 
-| 不进编排池（6） | 它的出口 |
+| 不进编排池（3） | 它的出口 |
 | --- | --- |
-| `recorder` / `scheduler` / `memory` | 单 Agent：数据操作与记忆意图 |
-| `expert` / `general` | 单 Agent：`coach` 直答（知识解释本来就是教练的活） |
-| `writer` | 并入 `planner`（成文是成品出口的一部分） |
+| `recorder` / `memory` | 单 Agent：数据操作与记忆意图 |
+| `general` | 兜底：问候 / 闲聊 / 未命中专业角色 |
+
+**已删除的 3 个「壳」**（2026-12）：`expert`（知识解释）/ `writer`（成文）/ `scheduler`（日程）。
+它们的共同点是**只有一段 system_prompt、没有自己的数据或工具**——那不是 agent，是 prompt 变体：
+expert 的职责本就归 `coach` 直答，writer 并入 `planner`，scheduler 从未实现过任何调度写入。
+判据只有一条：**这个角色有没有别人替代不了的数据或工具**。
 
 **为什么收敛**（2026-12 实测对照）：10 个角色里 `expert`/`coach`、`writer`/`planner`、`recorder`/`analyst` 职责互相覆盖，
 拆解要么「挑一个通才一步干完」、要么「全都派一遍」，多 Agent 于是退化成串行单 Agent。
 同一批 6 个复杂任务：**17 步 / 均值 2.8 → 14 步 / 均值 2.3**，`expert`（3 次）与 `writer`（1 次）归零；
 `clinician` 的伤病判断步保留（它带硬编码康复知识库与就医红线，不能靠 LLM 自由发挥替代）。
-被移出的 6 个角色能力没有丢，只是不再参与拆解。
+被移出编排池的角色能力没有丢，只是不再参与拆解。
 
 - 另有 `reviewer`(评审 Agent，PASS/ISSUES 协议) 供编排收口前复核——**评审三层加固**：
   ① 规则检查（`review_rules.py`，纯代码）把空产出/空串哨兵/降级文本/过短直接判不过，省掉一次 LLM 调用；
@@ -139,10 +147,10 @@ sport-agent-fullstack/
 │       ├── plan_store.py        # 计划库：pending 两段确认 / 切换 / 删除
 │       ├── skill_loader.py      # Skill 三级渐进加载 + 蒸馏 / patch（注册表版本号驱动目录缓存热更新）
 │       ├── memory.py            # 双存储记忆：SQLite 唯一真源 + WAL + jieba/FTS5 混合召回（向量侧可选）
-│       └── agents/              # 10 个 Agent 类 + reviewer + coach；目录分两份：AGENT_CATALOG（直答）/ ORCHESTRATE_CATALOG（编排池 4 个）
+│       └── agents/              # 直答 7 个 + reviewer + coach；目录分两份：AGENT_CATALOG（直答）/ ORCHESTRATE_CATALOG（编排池 4 个）
 │           ├── recorder_agent.py / analyst_agent.py / research_agent.py（类名 SearcherAgent）
-│           ├── posture_agent.py（类名 ClinicianAgent）/ expert_agent.py / planner_agent.py
-│           ├── memory_agent.py / scheduler_agent.py / writer_agent.py / general_agent.py
+│           ├── posture_agent.py（类名 ClinicianAgent）/ planner_agent.py
+│           ├── memory_agent.py / general_agent.py
 │           ├── coach_agent.py      # 谭成义人格教练：健身域唯一直答入口；PERSONA_CORE 人格层（不可自进化）+ skills/ 知识层
 │           ├── reviewer_agent.py   # 评审：PASS / ISSUES 协议（主循环内部节点，不参与 LLM 拆解）
 │           └── base.py         # BaseAgent._llm：空串注入哨兵兜底文案（供门控识别）
@@ -292,7 +300,8 @@ LLM 调用不打真实 API（mock/打桩）。OCR 可选依赖见 `requirements-
 - ✅ **分层确实生效但收益有限**（诚实记录）：「备战半马，查方法并排 8 周计划」仍拆成 3 层串行，31.4s
   （拆解 4.9s / searcher 5.5s / planner 9.3s / 评审 4.2s / **重写 7.4s**）。能并行的恰好都是不调 LLM 的
   快步骤，真正耗时的 planner/searcher 在计划里几乎总有真依赖；**评审不过触发的一次重写就占 24% 时长**。
-- ✅ **角色池收敛对照**：同一批 6 个复杂任务 17 步 → 14 步，`expert`/`writer` 不再被派。
+- ✅ **角色池收敛对照**：同一批 6 个复杂任务 17 步 → 14 步，`expert`/`writer` 不再被派；
+  这两个角色连同 `scheduler` 已在 2026-12 删除（只剩 prompt、没有独立能力）。
 - ✅ **SQLite 竞态修复**：8 线程 × 10 条并发暂存，修前 8 轮里 2 轮抛 `readonly database`，修后 0 轮；
   `pytest tests/` **284 passed 连跑 3 次稳定**（修前 5 次里 4 次红，且每次红的用例还不一样）。
 
@@ -309,7 +318,7 @@ LLM 调用不打真实 API（mock/打桩）。OCR 可选依赖见 `requirements-
 **多 Agent 主-从编排（本次大改核心，全链路实测）**
 - ✅ **`/supervise` JSON**：LLM 拆解 `[searcher, analyst, planner]`，planner 通过 `@s2` 依赖引用
   拿到 analyst 真实数据（5.0km / 心率区间 Z3 90% / TRIMP 23.7）生成周报，无兜底废话。
-- ✅ **失败门控**：expert 节点空返回 → 被哨兵检测 → `agent_error`，searcher 真实结果照常交付；
+- ✅ **失败门控**：某个子 Agent 空返回 → 被哨兵检测 → `agent_error`，其余步真实结果照常交付；
   `_synthesize` 空返回自动降级为「各节点真实产出汇总」，绝不丢结果。
 - ✅ **`/supervise?stream=1` SSE**：`start→plan→(agent_start/agent_done|agent_error)*→complete` 事件流逐帧推送。
 - ✅ **Java 薄转发**：`GET /api/orchestrate` 把 Python 事件流原样透传前端，200 `text/event-stream` 正常。
