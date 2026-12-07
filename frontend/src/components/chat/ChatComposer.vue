@@ -25,25 +25,30 @@
       </div>
 
       <div class="right">
-        <AppButton
-          variant="subtle"
-          size="sm"
-          :busy="orchestrating"
-          :disabled="busy"
-          :icon="FLOW_ICON"
-          @click="emit('orchestrate', text)"
+        <button
+          type="button"
+          class="deep-toggle"
+          :class="{ active: deepMode }"
+          :disabled="busy || orchestrating"
+          :title="
+            deepMode
+              ? '深度分析已开启：强制走数据采集 → 周期编排 → 独立安全评审全链路（点击切回自动）'
+              : '默认自动按需调用工具与安全评审；点亮后强制走完整多 Agent 深度分析'
+          "
+          @click="deepMode = !deepMode"
         >
-          多 Agent 编排
-        </AppButton>
+          <span class="deep-ico" v-html="FLOW_ICON" />
+          <span>深度分析</span>
+        </button>
         <AppButton
           variant="primary"
           size="sm"
-          :busy="busy"
-          :disabled="!text.trim() && !busy"
+          :busy="busy || orchestrating"
+          :disabled="!text.trim() && !busy && !orchestrating"
           :icon="SEND_ICON"
           @click="submit"
         >
-          发送
+          {{ deepMode ? '深度发送' : '发送' }}
         </AppButton>
       </div>
     </div>
@@ -72,6 +77,7 @@ const SEND_ICON = `<svg viewBox="0 0 24 24" ${STROKE}><path d="M4.5 12 20 5l-6.6
 const FLOW_ICON = `<svg viewBox="0 0 24 24" ${STROKE}><circle cx="6" cy="6.5" r="2.2"/><circle cx="18" cy="12" r="2.2"/><circle cx="6" cy="17.5" r="2.2"/><path d="M8.2 6.5h4.3a2 2 0 0 1 2 2v1.3M8.2 17.5h4.3a2 2 0 0 0 2-2v-1.3"/></svg>`
 
 const text = ref('')
+const deepMode = ref(false)
 const focus = ref(false)
 const ta = ref<HTMLTextAreaElement | null>(null)
 
@@ -84,8 +90,12 @@ function resize() {
 
 function submit() {
   const t = text.value.trim()
-  if (!t || props.busy) return
-  emit('send', t)
+  if (!t || props.busy || props.orchestrating) return
+  if (deepMode.value) {
+    emit('orchestrate', t)
+  } else {
+    emit('send', t)
+  }
   text.value = ''
   nextTick(resize)
 }
@@ -188,6 +198,44 @@ function onPaste(e: ClipboardEvent) {
 .icon-btn :deep(svg) {
   width: 15px;
   height: 15px;
+}
+
+.deep-toggle {
+  height: 30px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 999px;
+  font-size: var(--fs-xs);
+  color: var(--ink-3);
+  border: 1px solid var(--line);
+  background: var(--surface-3);
+  cursor: pointer;
+  transition: color var(--t-fast) var(--ease-out),
+    border-color var(--t-fast) var(--ease-out),
+    background var(--t-fast) var(--ease-out);
+}
+.deep-toggle:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+}
+.deep-toggle.active {
+  color: var(--accent-hi, var(--accent));
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.deep-toggle:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.deep-ico {
+  display: inline-flex;
+  align-items: center;
+}
+.deep-ico :deep(svg) {
+  width: 14px;
+  height: 14px;
 }
 
 .hint {

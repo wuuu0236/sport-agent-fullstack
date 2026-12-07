@@ -229,17 +229,21 @@ export function useAgentChat(opts: {
     }
   }
 
-  /** 手动触发多 Agent 主从编排（SSE 实时事件） */
+  /** 手动开启「深度分析」模式：强制走完整三 Agent 协作（Coach ⇄ Tools → Planner → Reviewer） */
   function orchestrateNow(inputText: string) {
     if (orchestrating.value) return
     const msg = (inputText || '').trim() || '请帮我生成本周的个人训练周报'
-    messages.value.push({ role: 'user', text: '【多 Agent 编排】' + msg })
+    messages.value.push({ role: 'user', text: '【深度分析】' + msg })
+    if (messages.value.length === 1) opts.onFirstMessage?.(msg)
     orchestrating.value = true
     pendingCommit.value = null
     const trace = pushThinking()
     orchestrate(msg, (e) => {
       applyEvent(e, trace)
-      if (e.type === 'complete' || e.type === 'error') orchestrating.value = false
+      if (e.type === 'complete' || e.type === 'error') {
+        orchestrating.value = false
+        loadProfile()
+      }
     })
   }
 
