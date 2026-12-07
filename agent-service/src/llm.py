@@ -105,6 +105,85 @@ def chat(messages, model=None, temperature=0.7, max_tokens=2048, thinking="disab
                 "LLM_API_KEY / LLM_BASE_URL 配置。")
 
 
+def _parse_tool_calls(raw_calls) -> list:
+    """把 OpenAI 格式的 tool_calls 规范化为统一结构；单条参数坏 JSON 时兜底空 dict。"""
+    out = []
+    for i, tc in enumerate(raw_calls or []):
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") or {}
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        raw_args = fn.get("arguments")
+        if isinstance(raw_args, dict):
+            args = raw_args
+            raw_str = json.dumps(raw_args, ensure_ascii=False)
+        else:
+            raw_str = str(raw_args or "{}")
+            try:
+                parsed = json.loads(raw_str)
+                args = parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                args = {}
+        out.append({
+            "id": str(tc.get("id") or f"call_{i + 1}"),
+            "name": name,
+            "arguments": args,
+            "raw_arguments": raw_str,
+        })
+    return out
+
+
+def chat_with_tools(messages, tools=None, tool_choice="auto", model=None,
+                    temperature=0.5, max_tokens=2048, thinking="disabled",
+                    base_url=None, api_key=None, timeout=60) -> dict:
+    """支持原生 Function Calling / 并行 Tool Calling 的对话调用。
+
+    返回规范化字典：
+      {"content": str, "tool_calls": list, "degraded": bool, "mock": bool}
+    保持 `chat()` 旧签名不动，所有既有调用方零影响；需要工具循环的 Coach 主图走本函数。
+    """
+    if config.CONFIG.mock_mode:
+        return {
+            "content": _mock_chat(messages),
+            "tool_calls": [],
+            "degraded": False,
+            "mock": True,
+        }
+    url = (base_url or config.CONFIG.LLM_BASE_URL).rstrip("/") + "/chat/completions"
+    payload = {
+        "model": model or config.CONFIG.LLM_MODEL,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "thinking": {"type": thinking},
+    }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = tool_choice
+    try:
+        data = _post_json(url, payload, timeout=timeout, api_key=api_key)
+        msg = (data.get("choices") or [{}])[0].get("message") or {}
+        content = (msg.get("content") or "").strip()
+        calls = _parse_tool_calls(msg.get("tool_calls"))
+        return {
+            "content": content,
+            "tool_calls": calls,
+            "degraded": False,
+            "mock": False,
+        }
+    except Exception as e:  # noqa: BLE001
+        print(f"[LLM] 调用失败: {type(e).__name__}: {e}", flush=True)
+        return {
+            "content": ("（LLM 暂时不可用，已降级）请稍后再试，或检查 .env 中的 "
+                        "LLM_API_KEY / LLM_BASE_URL 配置。"),
+            "tool_calls": [],
+            "degraded": True,
+            "mock": False,
+        }
+
+
 def _mock_chat(messages):
     last = messages[-1]["content"] if messages else ""
     return (
