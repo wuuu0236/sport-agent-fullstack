@@ -47,7 +47,7 @@
 
   ↓ Java 网关 :8080 —— Orchestrator 薄转发：原样透传 Python SSE 事件帧
   ↓ Python 协作图 :8001 —— LangGraph StateGraph（src/graph.py）
-      START → coach（谭成义人格 + 按需 Skill + 原生并行 Tool Calling）
+      START → coach（谭成义人格 + 长期记忆 + 原生并行 Tool Calling）
                ├─ 有 tool_calls → tools（层内并发执行，含 Agent-as-Tool: delegate_to_planner）
                │                    ├─ 若 Planner 已产完整成品 → 直进 review（省掉一次复述 LLM 调用）
                │                    └─ 否则回到 coach 继续推理
@@ -55,7 +55,8 @@
                     · 走了 Planner / 涉伤痛 / ACWR>1.3 / 深度模式 → review（0ms 规则门控 + 跨模型 5 维清单）
                         └─ ISSUES → rewrite（仅重写 1 次，失败则把评审意见附进成品）→ finish
                     · 低风险问答 / 纯数据查询 → 直接 finish（省 4~11s 延迟）
-      finish → complete(agent, output, final) → 若暂存区非空 → pending_commit(count, records) → END
+      finish → 若为通过评审的训练计划 → 自动暂存到左侧「计划」模块待确认
+            → complete(agent, output, final) → 若暂存区非空 → pending_commit(count, records) → END
   ↓ 强类型工具箱（src/tools.py，8 个标准 Tool）：
       query_runs(start_date, end_date) · get_load_metrics(weeks) · get_strength_trend(exercise_name)
       lookup_rehab_protocol(body_part) · web_search(query) · stage_workout_log(...)
@@ -90,7 +91,8 @@
   ① 规则检查（纯代码）把空产出/哨兵/降级文本/过短直接判不过，省掉一次 LLM 调用；
   ② 评审按**五维结构化清单**逐项给出 `[OK]`/`[NG]`；
   ③ 配 `REVIEW_MODEL` 可让评审走**另一套模型**（消除同模型自评盲区），未配置则回退同模型并在事件里如实标注 `reviewer_model`；评审降级或异常单独置位 `review_unavailable`，绝不混同「通过」。
-- **谭成义人格显式分两层**：① *基础人格层* `CoachAgent.PERSONA_CORE`（身份 / 核心原则 / 动作铁律 / 表达风格 / 边界声明），**只接受人工改代码**——`存技能` / `patch 技能` 只落盘 `skills/`，没有任何代码路径能回写它，防止自进化改跑偏人格；② *补充知识层* = `skills/` 下归属 coach 的 SKILL.md，运行时按触发词注入。**边界要说清**：跑步/力量解析、心率区间数值、TRIMP、ACWR 全是 `sport_data.py` 的确定性计算、不消费技能——知识层改的是**判读口径**，不是数值边界。**人格数据来源与验证口径**：谭成义人格由 2026-08-23 公开文字材料蒸馏而成（`谭成义健身视角.md`，附录列来源清单与诚实边界），二手材料置信度中等，靠「来源可溯 + 引用可查 + 结构自检 + 产品声明非本人」四层兜底。
+- **谭成义人格骨架单一真源**：`CoachAgent.PERSONA_CORE`（身份 / 核心原则 / 动作铁律 / 表达风格 / 边界声明）保存在代码常量中，由三 Agent 协作图与单调用路径共用。**边界要说清**：跑步/力量解析、心率区间数值、TRIMP、ACWR 全是 `sport_data.py` 的确定性计算。**人格数据来源与验证口径**：谭成义人格由 2026-08-23 公开文字材料蒸馏而成（`谭成义健身视角.md`，附录列来源清单与诚实边界），二手材料置信度中等，靠「来源可溯 + 引用可查 + 结构自检 + 产品声明非本人」四层兜底。
+- **为什么移除早期 Skill 系统（2026-12-08）**：接入 8 个强类型 Tool 后，原先 4 个手写 `SKILL.md` 的解析规则与康复红线已全部下沉进 Tool Schema 与确定性代码（`coach_hr_zones` 甚至硬编码了 190/55 心率与 SQLite 画像冲突），`存技能/patch 技能` 在真实私教场景几乎用不上，移除后主链路更干净、上下文更省 token。同时 `/chat` 真实模式收口为**真·单入口**（图外仅保留「替换当前计划 / 加入第二方案」确定性确认指令），记忆、目标变更与计划生成统一进协作图（且计划需经 `Reviewer` 通过后才自动暂存到左侧「计划」模块待确认）。
 - 旧单 Agent 端点（`/agent/{name}`、`/route`）与别名（`research`→searcher、`posture`→clinician、`memorist`→memory）以及无 key 时的离线 mock 规则兜底均完整保留。
 
 ## 技术栈（混合栈）
@@ -100,7 +102,7 @@
 | 前端        | Vue 3 + Vite（设计令牌体系 · **深/浅双主题** + 4 模块工作台 + 自研 SVG 图表 + SSE EventSource；多 Agent 协作走内联时间轴） |
 | 网关        | Spring Boot 3（薄转发：/api/chat、**/api/chat/stream(SSE 主路径)**、/api/import-image、/api/orchestrate、/api/commit、/api/health） |
 | Agent 能力层 | Python + FastAPI 微服务 + **LangGraph StateGraph** 轻量三 Agent 协作图（`coach ⇄ tools → [review → rewrite] → finish`）：**Coach**（谭成义人格 + 手写 OpenAI 协议并行 Tool Calling，8 个强类型工具）、**Planner**（Agent-as-Tool 无损成稿）、**Reviewer**（代码条件门控 + 跨模型安全评审） |
-| 记忆        | **SQLite 唯一真源（WAL 并发）** + 双存储（关于用户 / 助理笔记）+ **jieba + FTS5 混合召回** + 冻结快照注入；Markdown 仅作只读视图；画像面板支持**按稳定 id 逐条删除**（`POST /memory/forget` body {"id":N}，精确删，内容有包含关系的条目不会误删）+ Skill 三级渐进加载                 |
+| 记忆        | **SQLite 唯一真源（WAL 并发）** + 双存储（关于用户 / 助理笔记）+ **jieba + FTS5 混合召回** + 冻结快照注入；Markdown 仅作只读视图；画像面板支持**按稳定 id 逐条删除**（`POST /memory/forget` body {"id":N}，精确删，内容有包含关系的条目不会误删） |
 | 数据引擎      | SportStore 确定性计算：周聚合 / 周环比（缺口如实标注）/ 日负荷 / ACWR 急慢性负荷比（伤病风险）                 |
 | LLM       | DeepSeek `deepseek-chat`（OpenAI 兼容接口，无 key 自动 mock 降级）                     |
 
@@ -120,12 +122,11 @@ sport-agent-fullstack/
 │   ├── requirements.txt / requirements-dev.txt / requirements-ocr.txt
 │   ├── .env            # 含 LLM_API_KEY（已被根目录 .gitignore 排除，切勿提交）
 │   ├── data/           # 记忆与训练记录（自动生成）；暂存队列在 staged.db（SQLite，抗重启）
-│   ├── tests/          # pytest 264 条（21 个测试文件）：Tool Calling / 强类型工具箱 / 三 Agent 协作图 / 评审规则 / 解析 / 意图 / 分析 / 计划 / 技能 / 人格分层 / 存储 / 记忆删除 / 检索 / 暂存 / 落库防线 / 截图导入 / LLM 超时 / 编排上下文 / HTTP 鉴权
-│   ├── skills/         # 4 个可插拔教练技能（SKILL.md，按触发词动态挂载）——即 coach 的「补充知识层」
+│   ├── tests/          # pytest 249 条（20 个测试文件）：Tool Calling / 强类型工具箱 / 三 Agent 协作图 / 计划评审自动暂存 / 评审规则 / 解析 / 意图 / 分析 / 计划 / 人格核心 / 存储 / 记忆删除 / 检索 / 暂存 / 落库防线 / 截图导入 / LLM 超时 / 编排上下文 / HTTP 鉴权
 │   ├── .venv/          # 项目专属虚拟环境（LangGraph 依赖，不入库）
-│   ├── _dump_prompt.py # 诊断工具：打印任意输入真正发给 LLM 的完整提示词（4 层拼装结果，排障/自查用）
+│   ├── _dump_prompt.py # 诊断工具：打印当前三 Agent 主路径发给 Coach 的完整提示词
 │   └── src/
-│       ├── graph.py             # LangGraph StateGraph 轻量三 Agent 协作图：coach ⇄ tools → [review → rewrite] → finish
+│       ├── graph.py             # LangGraph StateGraph 轻量三 Agent 协作图：coach ⇄ tools → [review → rewrite] → finish（含评审后自动暂存计划）
 │       ├── tools.py             # 8 个强类型 Tool（OpenAI JSON Schema 手写协议）+ Planner Agent-as-Tool + 安全门控 meta
 │       ├── llm.py               # OpenAI 兼容 HTTP 调用层（chat / chat_with_tools / embed / vision + 指数退避重试 + timeout）
 │       ├── review_rules.py      # 评审第一层：规则检查（空/哨兵/降级/过短直接判不过，疑点提示不裁决）
@@ -135,10 +136,9 @@ sport-agent-fullstack/
 │       ├── sport_data.py        # SportStore：暂存队列（SQLite+WAL，抗重启）+ 周聚合/环比/日负荷/ACWR 确定性计算
 │       ├── sqlite_wal.py        # 两个 SQLite 库共用的「看门连接」：阻止 -wal 被并发 unlink 导致的只读竞态
 │       ├── plan_store.py        # 计划库：pending 两段确认 / 切换 / 删除
-│       ├── skill_loader.py      # Skill 三级渐进加载 + 蒸馏 / patch（注册表版本号驱动目录缓存热更新）
 │       ├── memory.py            # 双存储记忆：SQLite 唯一真源 + WAL + jieba/FTS5 混合召回（向量侧可选）
 │       └── agents/              # 核心三 Agent（coach / planner / reviewer）+ 兼容保留单调用 Agent
-│           ├── coach_agent.py      # 谭成义人格教练：PERSONA_CORE 人格层（不可自进化）+ skills/ 知识层
+│           ├── coach_agent.py      # 谭成义人格教练：PERSONA_CORE 人格骨架单一真源
 │           ├── planner_agent.py    # 周期编排专家：周报 / 多周计划成稿（强制注入全量用户画像）
 │           ├── reviewer_agent.py   # 独立安全评审：5 维清单 PASS/ISSUES 协议 + 跨模型支持
 │           ├── recorder_agent.py / analyst_agent.py / research_agent.py / posture_agent.py / memory_agent.py / general_agent.py
@@ -242,7 +242,7 @@ start-all.bat
 - **CORS**：旧版 `src/server.py`（休眠的 stdlib HTTP 入口）从 `*` 收紧为仅回显本机 Origin，并走同一 token 校验。
 - **异常脱敏**：Agent 内部异常只记服务端日志，客户端拿通用文案；旧版 `.env` 上传限制等回归见 `CHANGELOG.md`。
 
-## 测试（264 个用例，`pytest tests/` 全绿）
+## 测试（249 个用例，`pytest tests/` 全绿）
 
 ```bash
 cd agent-service
@@ -250,7 +250,7 @@ cd agent-service
 .venv/Scripts/python -m pytest tests/ -q
 ```
 
-`tests/` 下 21 个文件，覆盖十九层：
+`tests/` 下 20 个文件，覆盖十八层：
 
 | 层 | 文件 | 覆盖内容 |
 | --- | --- | --- |
@@ -258,12 +258,11 @@ cd agent-service
 | 强类型工具箱 | `test_tools.py` | `query_runs` 跨期日期过滤、`get_load_metrics` 周聚合/周环比/ACWR 高危门控、`lookup_rehab_protocol` 红线触发、`stage_workout_log` 只写暂存不污染正式库、`delegate_to_planner` 无损传参 |
 | 解析 | `test_parsers.py` | 文件导入（GPX / CSV / OCR 规则兜底） |
 | 意图 | `test_intent.py` | 目标检测、离线规则兜底判定、LLM 分类解析与回退、coach 意图分流 |
-| 三 Agent 协作图 | `test_graph.py` | 低风险直答快路径（0 工具不弹卡片）、并行 Tool Calling（Barrier 证明真并发 + 本批 `agent_start` 齐发）、`Planner` 直进评审快路径、ACWR/伤痛/深度模式强制安全门控、评审单次重写、重写失败保留评审意见、`review_unavailable` 诚实标注、`pending_commit` 收尾 |
+| 三 Agent 协作图 | `test_graph.py` | 低风险直答快路径（0 工具不弹卡片）、并行 Tool Calling（Barrier 证明真并发 + 本批 `agent_start` 齐发）、`Planner` 直进评审快路径、ACWR/伤痛/深度模式强制安全门控、评审单次重写、重写失败保留评审意见、`review_unavailable` 诚实标注、**通过评审的计划自动暂存待确认（周报与未过评审计划不暂存）**、`pending_commit` 收尾 |
 | 评审 | `test_review_rules.py` | 规则层判据边界（只有空 / 哨兵 / 降级 / 过短判 blocking，缺段落与数字无出处**只提示不裁决**）、`format_issues` 与评审闸门协议一致 |
 | 分析 | `test_analyze.py` | 心率区间 / 负荷 / 力量趋势 |
 | 计划 | `test_plan_store.py` · `test_plan_guard.py` · `test_planner_prompt.py` | 流转与并发、写入点质量门（拦降级文本）、planner 产出类型（周报 vs 计划）、**`plans.json` 原子写**（临时文件 + `os.replace`，不留半个 JSON、不留 tmp） |
-| 技能 | `test_skills.py` | 三级渐进加载 / 触发词去重 / 主理 Agent 门控 |
-| 人格分层 | `test_coach_persona.py` | **人格层不被自进化写入**（patch 技能后 `PERSONA_CORE` 字节不变）、知识层在对话路径与结构化路径（补建议）都被注入、`存技能` 后目录缓存热更新 |
+| 人格核心 | `test_coach_persona.py` | 谭成义 `PERSONA_CORE` 单一真源完整五块校验 + 结构化路径补建议异常不破坏主结果 |
 | 存储 | `test_memory.py` | 双存储读改写 + **WAL 并发（多线程 append 零丢失）** + 旧 Markdown/session.json 一次性迁移（幂等）+ 整套替换重建索引 + **`reset_long_term` 的「重置演示数据」语义**（长期记忆与会话历史一并清，与注释一致） |
 | 暂存 | `test_staged_store.py` | **跨进程/跨重启耐用**（新连接仍读到暂存记录）、FIFO 顺序、按 `_staged_id` 精确清除、8 线程并发暂存零丢失、**并发确认不重复入库**（原子抢占 `staged → committing`，起跑线对齐的多线程确认每条只落一次）、抢占租期回收（抢占方崩溃不卡死）、旧库自动补列 |
 | 截图导入 | `test_import_stage.py` | **截图导入闭环**：`staged_records` 必须带 `_staged_id`（前端要靠它精确确认，只给布尔量前端只能整队清空）、`_stage_import_data` 返回记录本体而非 bool、解析成功但无法入库时给出可读原因 |
@@ -424,7 +423,8 @@ agent-service 还提供：
 
 | 日期 | 版本 / 主题 | 类型 | 测试数 |
 |------|------------|------|--------|
-| 2026-12-07 | **轻量三 Agent 协作图重构**（Coach + Planner Agent-as-Tool + 条件安全 Reviewer）+ 手写原生并行 Tool Calling（8 工具，激活跨期查询/周聚合/ACWR）+ 前端「深度分析」胶囊开关 | `Changed` `Added` | **264**（含新增 12 条工具与调用单测） |
+| 2026-12-08 | **入口收口 + 移除冗余 Skill 系统**：`/chat` 真实模式统一进协作图（仅图外留「应用计划」确定性指令）；通过评审的训练计划自动暂存到左侧「计划」模块；移除已由 Tool Schema 取代的 `skill_loader`/`skills/` | `Changed` `Removed` | **249** |
+| 2026-12-07 | **轻量三 Agent 协作图重构**（Coach + Planner Agent-as-Tool + 条件安全 Reviewer）+ 手写原生并行 Tool Calling（8 工具，激活跨期查询/周聚合/ACWR）+ 前端「深度分析」胶囊开关 | `Changed` `Added` | 264 |
 | 2026-12-06 | SQLite 只读竞态修复（-wal 被并发 unlink）：记忆库/暂存库挂「看门连接」 | `Fixed` | 274 → **284** |
 | 2026-12-06 | **dispatch 分层并行**（层内并行 / 层间串行）+ 事件契约由「固定顺序」改为「约束式」 | `Changed` | 同上 |
 | 2026-12-06 | 编排角色池收敛 10 → 4（两份 catalog 分开）+ 依赖判定去假阳性（交付物词不再算依赖） | `Changed` `Fixed` | 同上 |
