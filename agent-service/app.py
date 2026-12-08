@@ -30,8 +30,6 @@ from src.supervisor import route
 from src.agents import get_agent
 from src.agents.memory_agent import is_memory_intent
 from src.agents.coach_agent import _user_max_hr
-from src.skill_loader import (match_skills, match_skills_for, is_distill_intent,
-                              is_patch_intent, distill_skill, patch_skill)
 from src.server import image_import, _import_save
 from src.sport_data import SportStore
 from src.orchestrator import SupervisorAgent
@@ -137,26 +135,8 @@ def _chat_dispatch(req: ChatReq, emit) -> dict:
         emit({"type": "complete", "status": "ok", "agent": agent, "output": out})
         return {"agent": agent, "output": out, "metadata": metadata or {}}
 
-    # 技能蒸馏 / 补丁（元动作，整体优先）：
-    # 「存技能：<主题> <正文>」「patch 技能 <name>：<补丁>」原先只在旧入口 server.py
-    # 处理，全栈化后线上入口 app.py 没接，用户说「存技能」会被当成普通消息路由掉，
-    # 技能自进化闭环在主路径等于断的（2026-09-07 修）。
-    # 必须整体处理、不拆分：技能正文常含句号，走多意图拆分会拆坏正文。
-    if is_distill_intent(req.message) or is_patch_intent(req.message):
-        try:
-            if is_distill_intent(req.message):
-                out = distill_skill(req.message)
-            else:
-                out = patch_skill(req.message)
-        except Exception as e:
-            out = f"技能操作失败：{e}"
-        memory.append_session("assistant", out)
-        return done("skill", out)
-
-    # 计划应用意图（必须最先判断）：用户对待确认计划回复「替换当前计划」/「加入第二方案」。
-    # 注意：不能放到记忆意图之后——「加入」是记忆触发词之一，会误被 is_memory_intent
-    # 截获，导致"加入第二方案"被当成记忆条目存进 USER.md 而不应用计划。
-    # 这两个动作词非常具体，不会与普通记忆请求（如「记住我膝盖不好」）冲突。
+    # 图外唯一确定性元指令：用户对待确认计划回复「替换当前计划」/「加入第二方案」。
+    # 0ms 直接改 plan_store，不需要走 LLM。
     plan_action = _detect_plan_action(req.message)
     if plan_action:
         res = plan_store.apply_pending(plan_action)
@@ -173,60 +153,51 @@ def _chat_dispatch(req: ChatReq, emit) -> dict:
         memory.append_session("assistant", out)
         return done("plan_manager", out)
 
-    # 记忆意图（记住/记下/记入/存入/放进…）必须先于目标变更检测：
-    # 「我想起来了，你记得吗」这类回忆句会被 _detect_goal 的「我想」正则截走，
-    # 误当成目标变更并生成计划（真实回归 bug）。元动作（记忆）优先级更高。
-    if is_memory_intent(req.message):
-        agent = get_agent("memory")
-        try:
-            out = agent.handle(req.message)
-        except Exception as e:
-            raise _agent_error("memory", e)
-        memory.append_session("assistant", out)
-        return done("memory", out)
+    # 真实模式（已配 LLM_API_KEY）：所有自然语言对话统一进入三 Agent 协作图
+    # （Coach ⇄ Tools → [Planner] → [Reviewer]）：
+    # · 80% 简单问答 / 查数据 / 记训练 / 存记忆只走 1 个 Agent（Coach + Tools），不走多余节点；
+    # · 复合句（「记住我膝盖受伤，顺便调下周练腿计划」）可一轮并行办完，不再被前置正则截断；
+    # · 计划生成走 Planner + Reviewer 安全评审通过后自动暂存到左侧「计划」模块待确认。
+    # 离线 mock 模式保留零 key 规则兜底，保证无 API key 也能演示与测试。
+    if config.CONFIG.mock_mode:
+        if is_memory_intent(req.message):
+            agent = get_agent("memory")
+            try:
+                out = agent.handle(req.message)
+            except Exception as e:
+                raise _agent_error("memory", e)
+            memory.append_session("assistant", out)
+            return done("memory", out)
 
-    # 训练目标变更意图（如「我要体测」「我想增肌」「目标换成…」）。
-    # 这类消息既是画像更新，也隐含要新计划，因此直接生成计划并询问应用方式，
-    # 不能交给记忆 Agent 只写 USER.md，否则计划模块不会联动刷新。
-    goal = _detect_goal(req.message)
-    if goal:
-        res = _handle_goal_change(req.message, goal)
-        # 目标变更内部已生成计划并落待确认，这里补一条 complete 让 SSE/前端有收尾信号
-        emit({"type": "complete", "status": "ok",
-              "agent": res.get("agent", "coach"), "output": res.get("output", "")})
-        return res
+        goal = _detect_goal(req.message)
+        if goal:
+            res = _handle_goal_change(req.message, goal)
+            emit({"type": "complete", "status": "ok",
+                  "agent": res.get("agent", "coach"), "output": res.get("output", "")})
+            return res
 
-    # 生成/更新计划意图：用户明确要生成新计划且没有待确认计划时，直接生成并询问如何应用
-    if _is_plan_generate_intent(req.message):
-        goal = _current_goal_from_message(req.message) or _read_active_goal()
-        try:
-            task = f"请帮我生成一份{goal}训练计划"
-            plan_text = _coach_answer(task)
-            # 质量门：没真正生成出计划就不要落库，如实告知重试
-            if not _stage_plan(goal, plan_text):
-                out = (
-                    f"⚠️ 「{goal}」计划这次没生成成功（模型未返回可用内容），"
-                    "所以**没有**写入计划模块。你可以说「帮我生成"
-                    f"{goal}计划」再试一次。"
-                )
-            else:
-                out = (
-                    f"📋 已生成「{goal}」训练计划。\n\n"
-                    "回复「替换当前计划」即可用新计划覆盖左侧「计划」模块；"
-                    "回复「加入第二方案」则保留旧计划，把它作为可选方案加入。"
-                )
-        except Exception as e:
-            out = f"生成计划时出错：{e}。你可以换个说法再试。"
-        memory.append_session("assistant", out)
-        return done("plan_manager", out)
+        if _is_plan_generate_intent(req.message):
+            goal = _current_goal_from_message(req.message) or _read_active_goal()
+            try:
+                task = f"请帮我生成一份{goal}训练计划"
+                plan_text = _coach_answer(task)
+                if not _stage_plan(goal, plan_text):
+                    out = (
+                        f"⚠️ 「{goal}」计划这次没生成成功（模型未返回可用内容），"
+                        "所以**没有**写入计划模块。你可以说「帮我生成"
+                        f"{goal}计划」再试一次。"
+                    )
+                else:
+                    out = (
+                        f"📋 已生成「{goal}」训练计划。\n\n"
+                        "回复「替换当前计划」即可用新计划覆盖左侧「计划」模块；"
+                        "回复「加入第二方案」则保留旧计划，把它作为可选方案加入。"
+                    )
+            except Exception as e:
+                out = f"生成计划时出错：{e}。你可以换个说法再试。"
+            memory.append_session("assistant", out)
+            return done("plan_manager", out)
 
-
-    # 主路径收敛（2026-12）：
-    # · 真实模式（已配 LLM_API_KEY）：直接进入统一轻量三 Agent 协作图（Coach ⇄ Tools →
-    #   Planner → 条件 Reviewer），省掉前置 intent.classify 与关键词路由两道多余关卡。
-    #   简单问答在图内 1 次 Coach 直出（不发 agent_start，前端不建时间轴）；
-    #   涉及查数 / 康复 / 计划 / 过载时自动并行调工具并按需进入 Planner + Reviewer。
-    # · 离线 mock 模式：保留零依赖关键词规则与单 Agent 路由，确保无 key 也能跑通演示。
     use_graph = not config.CONFIG.mock_mode
     decision = {"kind": ORCHESTRATE, "reason": "统一三 Agent 协作图", "suggested_agents": [],
                 "via": "graph"}
@@ -242,12 +213,14 @@ def _chat_dispatch(req: ChatReq, emit) -> dict:
             emit(e)            # 同步推给调用方：SSE 下就是实时帧
 
         sv = SupervisorAgent()
-        final = sv.run(req.message, emit=_emit)
+        try:
+            final = sv.run(req.message, emit=_emit)
+        except Exception as e:
+            raise _agent_error("supervisor", e)
         has_steps = any(
             e.get("type") in ("agent_start", "agent_done", "agent_error")
             for e in events
         )
-        # 中间产出先入 session（一条摘要），再写最终成品——顺序反映真实发生次序。
         mid = _summarize_events(events)
         if mid:
             memory.append_session("assistant", mid)
@@ -259,8 +232,7 @@ def _chat_dispatch(req: ChatReq, emit) -> dict:
             "output": final,
             "mode": "orchestrated" if has_steps else "direct",
             "metadata": {
-                "used_skills": list(sv.used_skills.keys()),
-                "skill_hits": sv.used_skills,
+                **(getattr(sv, "last_meta", None) or {}),
                 "intent": decision,
             },
         }
@@ -269,35 +241,22 @@ def _chat_dispatch(req: ChatReq, emit) -> dict:
         return resp
     name = route(req.message)
     agent = get_agent(name)
-    # 技能注入带主理 Agent 门控：只给本 Agent 该吃的 SOP（避免解析 SOP 串进教练分析）；
-    # coach 例外吸收 clinician 技能，保证伤痛回答不丢康复与就医红线。
-    skills = match_skills_for(req.message, agent.name)
-    ctx = {"skills": skills}
-    if req.context:
-        ctx.update(req.context)
+    ctx = dict(req.context or {})
     try:
         out = agent.handle(req.message, ctx)
     except IOError as e:
-        # 训练记录落盘失败（磁盘满/权限）：SportStore._save 现在会抛出而不是静默，
-        # 这里如实告诉用户「没存进去」，别退化成一句看不出所以然的 500。
         raise HTTPException(status_code=503,
                             detail=f"训练记录没能写入本地磁盘：{e}") from e
     except Exception as e:
         raise _agent_error(name, e)
     memory.append_session("assistant", out)
-    # 单 Agent 直答也走 complete 事件：SSE 客户端靠 agent 字段决定气泡署名，
-    # 同时「没有 plan 事件」就是前端的判据——直答不建协作时间轴（避免 0 步空卡片）。
-    return done(name, out, {"used_skills": [s.get("name") for s in skills],
-                            "intent": decision})
+    return done(name, out, {"intent": decision})
 
 
 @app.post("/agent/{name}")
 def agent_call(name: str, req: AgentReq):
     agent = get_agent(name)
-    skills = match_skills_for(req.input, get_agent(name).name)
-    ctx = {"skills": skills}
-    if req.context:
-        ctx.update(req.context)
+    ctx = dict(req.context or {})
     try:
         out = agent.handle(req.input, ctx)
     except Exception as e:
@@ -305,7 +264,7 @@ def agent_call(name: str, req: AgentReq):
     return {
         "agent": name,
         "output": out,
-        "metadata": {"used_skills": [s.get("name") for s in skills]},
+        "metadata": {},
     }
 
 
@@ -655,18 +614,9 @@ def _supervise_stream(task: str):
 
 
 def _coach_answer(msg: str) -> str:
-    """把消息交给 coach（谭成义）单 Agent 直答，返回输出文本。
-
-    健身域统一出口：跑步/减脂/增肌/练部位/伤痛/计划都先走这里，
-    保证用户始终从蒸馏到的谭成义视角得到回答，而非被多 Agent 拆成通用内容。
-
-    失败时**抛出异常**，由调用方决定降级话术：绝不把「教练生成建议时出错：…」
-    当成正常回答返回——调用方会把返回文本当计划内容暂存，错误信息就变成了一份
-    「计划」（历史事故：编排综合降级文本被存成「练胸」计划）。
-    """
+    """把消息交给 coach（谭成义）单 Agent 直答（离线兜底 / `/plan/generate` 内部用）。"""
     agent = get_agent("coach")
-    skills = match_skills_for(msg, "coach")
-    return agent.handle(msg, {"skills": skills})
+    return agent.handle(msg, {})
 
 
 # 降级/错误文本标记：命中即是「这次没真正生成出计划」，

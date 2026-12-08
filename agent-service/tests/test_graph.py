@@ -61,6 +61,7 @@ class StubBackend(GraphBackend):
         self.tool_calls_seen = []
         self.review_calls = 0
         self.rewrite_calls = 0
+        self.staged_plans = []
 
     def call_coach(self, messages, tools, force_deep=False):
         idx = min(self.coach_calls, len(self.coach_turns) - 1)
@@ -90,6 +91,10 @@ class StubBackend(GraphBackend):
         if self.rewrite_exc:
             raise self.rewrite_exc
         return self.rewrite_result if self.rewrite_result is not None else f"【已修正】{draft}"
+
+    def stage_plan(self, goal, content):
+        self.staged_plans.append((goal, content))
+        return True
 
 
 class TestFastPathAndTools:
@@ -293,3 +298,75 @@ class TestReviewAndRewriteGuardrails:
         assert _review_failed("ISSUES\n错") is True
         assert _review_failed("PASS") is False
         assert _review_failed("（LLM 暂时不可用，已降级）") is False
+
+
+class TestReviewedPlanAutoStaging:
+    def test_reviewed_training_plan_is_auto_staged(self):
+        backend = StubBackend(
+            coach_turns=[{
+                "content": "",
+                "tool_calls": [
+                    {"id": "tc_p", "name": "delegate_to_planner", "arguments": {"task": "帮我生成减脂三分化计划"}},
+                ],
+            }],
+            tool_results={
+                "delegate_to_planner": {
+                    "ok": True,
+                    "tool": "delegate_to_planner",
+                    "ui_agent": "planner",
+                    "output": STUB_PLAN,
+                    "meta": {"used_planner": True},
+                }
+            },
+        )
+        out, meta = run_orchestration("帮我生成减脂三分化计划", backend=backend)
+        assert meta["plan_staged"] is True
+        assert len(backend.staged_plans) == 1
+        assert "减脂" in backend.staged_plans[0][0]
+        assert "替换当前计划" in out
+
+    def test_weekly_report_is_not_staged_as_plan(self):
+        backend = StubBackend(
+            coach_turns=[{
+                "content": "",
+                "tool_calls": [
+                    {"id": "tc_w", "name": "delegate_to_planner", "arguments": {"task": "帮我生成本周训练周报"}},
+                ],
+            }],
+            tool_results={
+                "delegate_to_planner": {
+                    "ok": True,
+                    "tool": "delegate_to_planner",
+                    "ui_agent": "planner",
+                    "output": STUB_PLAN,
+                    "meta": {"used_planner": True},
+                }
+            },
+        )
+        _out, meta = run_orchestration("帮我生成本周训练周报", backend=backend)
+        assert meta["plan_staged"] is False
+        assert backend.staged_plans == []
+
+    def test_unfixed_review_issues_blocks_plan_staging(self):
+        backend = StubBackend(
+            coach_turns=[{
+                "content": "",
+                "tool_calls": [
+                    {"id": "tc_p", "name": "delegate_to_planner", "arguments": {"task": "排一份4周半马计划"}},
+                ],
+            }],
+            tool_results={
+                "delegate_to_planner": {
+                    "ok": True,
+                    "tool": "delegate_to_planner",
+                    "ui_agent": "planner",
+                    "output": STUB_PLAN,
+                    "meta": {"used_planner": True},
+                }
+            },
+            review_result=("ISSUES\n[NG] 安全红线：未考虑膝伤", "critic", False),
+            rewrite_result="（模型本次未生成内容）",  # 重写失败
+        )
+        _out, meta = run_orchestration("排一份4周半马计划", backend=backend)
+        assert meta["plan_staged"] is False
+        assert backend.staged_plans == []

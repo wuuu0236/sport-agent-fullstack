@@ -52,13 +52,32 @@ class TestErrorSanitization:
         from src.agents import get_agent
 
         monkeypatch.setattr(config.CONFIG, "AGENT_AUTH_TOKEN", "")
-        # mock 模式下 memory 意图直接落盘，不走 LLM —— 用它是为了稳定触发
+        monkeypatch.setattr(config.CONFIG, "LLM_API_KEY", "")
+        # mock 模式下 memory 意图直接走单 Agent，不触网 —— 用它是为了稳定触发
         # agent 内部异常：把 handle 换成会炸的桩
         def boom(msg, ctx=None):
             raise RuntimeError("秘密：/Users/24162/.env 内部路径泄漏")
 
         monkeypatch.setattr(get_agent("memory"), "handle", boom)
         r = client.post("/chat", json={"message": "记住我静息心率55"})
+        assert r.status_code == 500
+        detail = r.json().get("detail", "")
+        assert "秘密" not in detail
+        assert "执行失败" in detail
+
+    def test_graph_exception_not_leaked_in_real_mode(self, client, monkeypatch):
+        """真实模式走统一三 Agent 图抛异常时，同样脱敏不泄路径。"""
+        import app as app_module
+
+        monkeypatch.setattr(config.CONFIG, "AGENT_AUTH_TOKEN", "")
+        monkeypatch.setattr(config.CONFIG, "LLM_API_KEY", "test-key")
+
+        class BoomSV:
+            def run(self, task, emit=None):
+                raise RuntimeError("秘密：/Users/24162/.env 图内泄漏")
+
+        monkeypatch.setattr(app_module, "SupervisorAgent", BoomSV)
+        r = client.post("/chat", json={"message": "怎么练胸"})
         assert r.status_code == 500
         detail = r.json().get("detail", "")
         assert "秘密" not in detail
