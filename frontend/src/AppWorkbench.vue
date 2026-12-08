@@ -67,7 +67,7 @@ const STROKE =
   'fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"'
 
 const ICONS = {
-  brand: `<svg viewBox="0 0 24 24" fill="none"><path d="M13.4 2.2 4.6 13.4h4.9l-1.6 8.4 9.3-11.6h-5z" fill="url(#brandGrad)"/><defs><linearGradient id="brandGrad" x1="4" y1="2" x2="18" y2="22" gradientUnits="userSpaceOnUse"><stop stop-color="#7CC0FF"/><stop offset="1" stop-color="#2AD4C8"/></linearGradient></defs></svg>`,
+  brand: `<svg viewBox="0 0 24 24" fill="none"><path d="M13.4 2.2 4.6 13.4h4.9l-1.6 8.4 9.3-11.6h-5z" fill="url(#brandGrad)"/><defs><linearGradient id="brandGrad" x1="4" y1="2" x2="18" y2="22" gradientUnits="userSpaceOnUse"><stop stop-color="#FF9A62"/><stop offset="1" stop-color="#FF5526"/></linearGradient></defs></svg>`,
   chat:
     `<svg viewBox="0 0 24 24" ${STROKE}><path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-6.6l-4 3.1a.5.5 0 0 1-.8-.4V16H6a2 2 0 0 1-2-2z"/><path d="M8.4 8.7h7.2M8.4 11.6h4.4"/></svg>`,
   activity:
@@ -82,14 +82,14 @@ const ICONS = {
 
 // 模块注册表：每项带专属色相 --mod，驱动导航高亮与氛围光
 const MODULES = [
-  { id: 'chat', name: '对话', iconSvg: ICONS.chat, view: ChatView, hue: '#3d8bff' },
-  { id: 'dashboard', name: '数据', iconSvg: ICONS.activity, view: DashboardView, hue: '#2ad4c8' },
-  { id: 'plan', name: '计划', iconSvg: ICONS.calendar, view: PlanView, hue: '#8b7bff' },
-  { id: 'memory', name: '记忆', iconSvg: ICONS.sparkles, view: MemoryView, hue: '#f0b23c' },
+  { id: 'chat', name: '对话', iconSvg: ICONS.chat, view: ChatView, hue: '#ff6430' },
+  { id: 'dashboard', name: '数据', iconSvg: ICONS.activity, view: DashboardView, hue: '#1ed6b5' },
+  { id: 'plan', name: '计划', iconSvg: ICONS.calendar, view: PlanView, hue: '#9d7bff' },
+  { id: 'memory', name: '记忆', iconSvg: ICONS.sparkles, view: MemoryView, hue: '#f2b43b' },
 ]
 
 const current = ref<string>('chat')
-const currentHue = computed(() => MODULES.find((m) => m.id === current.value)?.hue ?? '#3d8bff')
+const currentHue = computed(() => MODULES.find((m) => m.id === current.value)?.hue ?? '#ff6430')
 const currentView = computed(() => MODULES.find((m) => m.id === current.value)?.view ?? ChatView)
 
 // ---- 模块深链：URL hash 与当前模块双向同步（刷新/分享链接停在原模块） ----
@@ -182,7 +182,7 @@ function applyWallpaper(stored: string | null) {
   -webkit-mask-image: radial-gradient(ellipse 80% 70% at 50% 30%, #000 30%, transparent 100%);
 }
 
-/* ---------- 侧边导航：四个模块入口做成有分量的卡片 ---------- */
+/* ---------- 侧边导航：74px 精炼工作台导轨 ---------- */
 .rail {
   position: relative;
   z-index: var(--z-sticky);
@@ -192,10 +192,10 @@ function applyWallpaper(stored: string | null) {
   flex-direction: column;
   align-items: center;
   gap: var(--sp-3);
-  padding: var(--sp-4) var(--sp-3) var(--sp-3);
+  padding: 14px 8px 12px;
   background: var(--glass);
-  backdrop-filter: blur(20px) saturate(150%);
-  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  backdrop-filter: blur(20px) saturate(140%);
+  -webkit-backdrop-filter: blur(20px) saturate(140%);
   border-right: 1px solid var(--line);
 }
 
@@ -203,146 +203,136 @@ function applyWallpaper(stored: string | null) {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
-  padding: 2px 0 16px;
+  gap: 6px;
+  padding: 2px 0 14px;
   width: 100%;
   border-bottom: 1px solid var(--line);
 }
 .brand-mark {
-  width: 46px;
-  height: 46px;
+  width: 38px;
+  height: 38px;
   display: grid;
   place-items: center;
-  border-radius: var(--r-lg);
-  background: linear-gradient(160deg, rgba(61, 139, 255, 0.2), rgba(42, 212, 200, 0.08));
-  border: 1px solid var(--line-2);
-  box-shadow: var(--hairline-top), 0 10px 24px -14px rgba(61, 139, 255, 0.8);
+  border-radius: 12px;
+  background: linear-gradient(160deg, rgba(255, 100, 48, 0.22), rgba(255, 100, 48, 0.06));
+  border: 1px solid rgba(255, 100, 48, 0.28);
+  box-shadow: var(--hairline-top), 0 8px 20px -12px rgba(255, 100, 48, 0.85);
 }
 .brand-mark :deep(svg) {
-  width: 27px;
-  height: 27px;
+  width: 21px;
+  height: 21px;
 }
 .brand-name {
-  font-size: var(--fs-2xs);
-  font-weight: var(--fw-semi);
-  letter-spacing: 0.2em;
-  text-indent: 0.2em;
+  font-size: 11px;
+  font-weight: var(--fw-bold);
+  letter-spacing: 0.16em;
+  text-indent: 0.16em;
   color: var(--ink-3);
 }
 
-/* 四个入口均分导轨主体高度（space-evenly），整根导轨都被占满，不再是挤在中间的一小簇 */
 .nav {
   flex: 1;
   min-height: 0;
   width: 100%;
   display: flex;
   flex-direction: column;
-  justify-content: space-evenly;
+  justify-content: flex-start;
+  padding-top: 6px;
   gap: 8px;
 }
 
 .nav-btn {
   position: relative;
   width: 100%;
-  flex: 0 1 auto;
-  height: 108px;
-  min-height: 0;
+  height: 60px;
+  flex: none;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 10px;
-  padding: 12px 6px;
-  border-radius: var(--r-lg);
+  gap: 5px;
+  padding: 6px 4px;
+  border-radius: var(--r-md);
   color: var(--ink-3);
   border: 1px solid transparent;
   transition: color var(--t-base) var(--ease-out),
     background var(--t-base) var(--ease-out), border-color var(--t-base) var(--ease-out),
-    box-shadow var(--t-base) var(--ease-out), transform var(--t-base) var(--ease-out);
+    box-shadow var(--t-base) var(--ease-out), transform var(--t-fast) var(--ease-out);
 }
-/* 悬停先预告模块色，让「这块属于哪个模块」在点之前就有反馈 */
 .nav-btn:hover {
-  color: var(--mod);
-  background: color-mix(in srgb, var(--mod) 10%, var(--surface-3));
-  border-color: color-mix(in srgb, var(--mod) 26%, transparent);
-  transform: translateY(-1px);
+  color: var(--ink);
+  background: color-mix(in srgb, var(--mod) 9%, var(--surface-3));
+  border-color: color-mix(in srgb, var(--mod) 22%, transparent);
 }
 .nav-btn:active {
-  transform: translateY(0) scale(0.985);
+  transform: scale(0.97);
 }
 
-/* 激活态：整卡模块色渐变 + 图标底座实心 + 外发光，「我在哪」一眼可见 */
 .nav-btn.active {
   color: var(--mod);
   background: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--mod) 22%, transparent),
-    color-mix(in srgb, var(--mod) 7%, transparent)
+    color-mix(in srgb, var(--mod) 18%, transparent),
+    color-mix(in srgb, var(--mod) 6%, transparent)
   );
-  border-color: color-mix(in srgb, var(--mod) 36%, transparent);
+  border-color: color-mix(in srgb, var(--mod) 34%, transparent);
   box-shadow: var(--hairline-top),
-    0 12px 28px -16px color-mix(in srgb, var(--mod) 80%, transparent);
+    0 10px 22px -14px color-mix(in srgb, var(--mod) 85%, transparent);
 }
 .nav-btn.active:hover {
   background: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--mod) 27%, transparent),
-    color-mix(in srgb, var(--mod) 10%, transparent)
+    color-mix(in srgb, var(--mod) 23%, transparent),
+    color-mix(in srgb, var(--mod) 8%, transparent)
   );
 }
-/* 左缘指示条：贴着导轨左边框 */
 .nav-btn.active::before {
   content: '';
   position: absolute;
-  left: calc(var(--sp-3) * -1);
+  left: -8px;
   top: 50%;
   transform: translateY(-50%);
   width: 3px;
-  height: 40px;
-  border-radius: var(--r-full);
+  height: 26px;
+  border-radius: 0 var(--r-full) var(--r-full) 0;
   background: var(--mod);
-  box-shadow: 0 0 16px color-mix(in srgb, var(--mod) 85%, transparent);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--mod) 85%, transparent);
 }
 
-/* 图标底座：四个入口共用同一视觉锚点；激活时被模块色实心填充。
-   填充色向深色压一档（而不是直接用亮色），保证白色图标在其上可读。 */
 .nav-ico {
-  width: 48px;
-  height: 48px;
+  width: 30px;
+  height: 30px;
   flex: none;
   display: grid;
   place-items: center;
-  border-radius: var(--r-md);
-  background: color-mix(in srgb, var(--surface-3) 72%, transparent);
-  border: 1px solid var(--line);
-  box-shadow: var(--hairline-top);
+  border-radius: 9px;
+  background: transparent;
+  border: 1px solid transparent;
   transition: background var(--t-base) var(--ease-out),
     border-color var(--t-base) var(--ease-out), box-shadow var(--t-base) var(--ease-out),
     color var(--t-base) var(--ease-out);
 }
 .nav-ico :deep(svg) {
-  width: 26px;
-  height: 26px;
+  width: 19px;
+  height: 19px;
 }
 .nav-btn:hover .nav-ico {
   color: var(--mod);
-  background: color-mix(in srgb, var(--mod) 13%, var(--surface-4));
-  border-color: color-mix(in srgb, var(--mod) 32%, transparent);
 }
 .nav-btn.active .nav-ico {
   color: #fff;
   background: linear-gradient(
     160deg,
-    color-mix(in srgb, var(--mod) 72%, #0b1220 28%),
-    color-mix(in srgb, var(--mod) 48%, #0b1220 52%)
+    color-mix(in srgb, var(--mod) 88%, #0a0c10 12%),
+    color-mix(in srgb, var(--mod) 62%, #0a0c10 38%)
   );
-  border-color: color-mix(in srgb, var(--mod) 62%, transparent);
-  box-shadow: 0 8px 20px -9px color-mix(in srgb, var(--mod) 90%, transparent),
-    inset 0 1px 0 rgba(255, 255, 255, 0.32);
+  border-color: color-mix(in srgb, var(--mod) 60%, transparent);
+  box-shadow: 0 6px 16px -8px color-mix(in srgb, var(--mod) 95%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
 }
 
 .nav-txt {
-  font-size: var(--fs-sm);
+  font-size: 11.5px;
   font-weight: var(--fw-medium);
   letter-spacing: 0.02em;
 }
@@ -350,7 +340,6 @@ function applyWallpaper(stored: string | null) {
   font-weight: var(--fw-semi);
 }
 
-/* 导轨底部：外观设置（与上方入口同一套零件，但不参与平分高度） */
 .rail-foot {
   flex: none;
   width: 100%;
@@ -358,8 +347,8 @@ function applyWallpaper(stored: string | null) {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  padding: 14px 6px 4px;
+  gap: 4px;
+  padding: 10px 4px 6px;
   border-radius: var(--r-md);
   color: var(--ink-3);
   border-top: 1px solid var(--line);
@@ -368,10 +357,6 @@ function applyWallpaper(stored: string | null) {
 .rail-foot:hover {
   color: var(--ink);
   background: var(--surface-3);
-}
-.rail-foot:hover .nav-ico {
-  background: var(--surface-4);
-  border-color: var(--line-3);
 }
 
 /* ---------- 主工作区 ---------- */

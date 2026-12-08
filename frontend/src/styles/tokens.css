@@ -1,88 +1,86 @@
 /* ============================================================================
-   设计令牌（Design Tokens）—— 深色高级运动风
+   设计令牌（Design Tokens）—— 铁馆运动性能实验室（Obsidian Carbon × Athletic Ember）
    ----------------------------------------------------------------------------
-   所有颜色 / 间距 / 圆角 / 阴影 / 动效只在这里定义，组件一律引用 var()。
-   质感三件套：
-     1) 分层表面（surface-0..4）：靠明度差而非边框堆叠建立层级；
-     2) 发丝内高光（--hairline-top）：卡片顶部 1px 内阴影，模拟光线掠过；
-     3) 大范围柔和投影（--shadow-*）：越高的层级投影越大越散。
-
-   兼容层：文件末尾保留旧变量名（--bg / --card / --muted ...）映射到新令牌，
-   未重构的旧组件仍可正常工作。
+   主色：运动熔岩橙（#ff6430）＋ 遥测青（#1ed6b5），替代泛用蓝紫 SaaS 配色；
+   表面：深炭黑分层（surface-0..4）＋ 1px 发丝高光 ＋ 柔和投影；
+   浅色模式（data-theme="light"）：高可读性粉笔灰白工作室风格。
    ========================================================================== */
 
 :root {
-  /* ---------- 表面分层（由深到浅＝由低到高） ---------- */
-  --surface-0: #0d1015; /* 应用底色 */
-  --surface-1: #131822; /* 面板 / 侧栏 */
-  --surface-2: #19202b; /* 卡片 */
-  --surface-3: #212a37; /* 抬升 / 悬停 */
-  --surface-4: #2a3543; /* 激活 / 输入框内层 */
-  --glass: rgba(19, 24, 34, 0.72);
-  --glass-strong: rgba(13, 16, 21, 0.86);
+  /* ---------- 表面分层（深炭黑，由低到高） ---------- */
+  --surface-0: #0a0c10; /* 应用底色 */
+  --surface-1: #101319; /* 面板 / 侧栏 */
+  --surface-2: #161b23; /* 卡片 */
+  --surface-3: #1e2530; /* 抬升 / 悬停 */
+  --surface-4: #27303e; /* 激活 / 输入框内层 */
+  --glass: rgba(16, 19, 25, 0.78);
+  --glass-strong: rgba(10, 12, 16, 0.9);
 
-  /* ---------- 描边（一律低对比，靠明度差分层） ---------- */
-  --line: rgba(255, 255, 255, 0.07);
-  --line-2: rgba(255, 255, 255, 0.11);
-  --line-3: rgba(255, 255, 255, 0.18);
+  /* ---------- 描边（低对比发丝线） ---------- */
+  --line: rgba(255, 255, 255, 0.068);
+  --line-2: rgba(255, 255, 255, 0.115);
+  --line-3: rgba(255, 255, 255, 0.19);
 
   /* ---------- 文字 ---------- */
-  --ink: #eaeff7; /* 标题 / 主文本 */
-  --ink-2: #a9b4c4; /* 次要文本 */
-  --ink-3: #77839a; /* 说明 / 占位 */
-  --ink-4: #545f70; /* 极弱 / 时间戳 */
-  --ink-inv: #0d1015; /* 反色（用于亮色按钮上的文字） */
+  --ink: #f0f2f6; /* 标题 / 主文本 */
+  --ink-2: #b4bcc9; /* 次要文本 */
+  --ink-3: #7c8698; /* 说明 / 占位 */
+  --ink-4: #566072; /* 极弱 / 时间戳 */
+  --ink-inv: #0a0c10; /* 反色 */
 
-  /* ---------- 主题中性色（深浅主题各自覆盖，组件里禁止写死） ---------- */
-  --code-ink: #cfe4ff; /* 行内代码文字 */
-  --row-alt: rgba(255, 255, 255, 0.014); /* 表格斑马纹 */
-  --grid-ink: rgba(255, 255, 255, 0.022); /* 氛围层网格线 */
-  --ambient-opacity: 0.5; /* 氛围光球强度 */
-  --sel-bg: rgba(61, 139, 255, 0.32);
+  /* ---------- 主题中性色 ---------- */
+  --code-ink: #ffd1be;
+  --row-alt: rgba(255, 255, 255, 0.015);
+  --grid-ink: rgba(255, 255, 255, 0.02);
+  --ambient-opacity: 0.44;
+  --sel-bg: rgba(255, 100, 48, 0.28);
   --sel-ink: #ffffff;
-  --veil: rgba(6, 9, 13, 0.5); /* 抽屉/弹层遮罩 */
-  --veil-strong: rgba(9, 13, 19, 0.72); /* 拖拽上传全屏遮罩 */
-  --sheen: rgba(255, 255, 255, 0.16); /* 卡片顶部 1px 横向渐隐光 */
-  --foot-bg: rgba(0, 0, 0, 0.16); /* 卡片页脚底色 */
-  --coach-ink: #ffb08a; /* 教练头像 / 欢迎页橙色前景 */
-  --hero-ink-grad: linear-gradient(180deg, #ffffff, #b9c6d8); /* 计划名渐变字 */
+  --veil: rgba(5, 7, 11, 0.56);
+  --veil-strong: rgba(7, 9, 14, 0.76);
+  --sheen: rgba(255, 255, 255, 0.14);
+  --foot-bg: rgba(0, 0, 0, 0.18);
+  --coach-ink: #ff9a73;
+  --hero-ink-grad: linear-gradient(180deg, #ffffff 10%, #c8cfd9 100%);
 
-  /* ---------- 品牌色（蓝→青渐变，运动科技感） ---------- */
-  --accent: #3d8bff;
-  --accent-hi: #5ea3ff;
-  --accent-2: #2ad4c8;
-  --grad-accent: linear-gradient(135deg, #3d8bff 0%, #2ad4c8 100%);
-  --grad-accent-soft: linear-gradient(135deg, rgba(61, 139, 255, 0.16) 0%, rgba(42, 212, 200, 0.12) 100%);
+  /* ---------- 品牌色（运动熔岩橙 → 暖琥珀；遥测青辅色） ---------- */
+  --accent: #ff6430;
+  --accent-hi: #ff8559;
+  --accent-2: #1ed6b5;
+  --grad-accent: linear-gradient(135deg, #ff6430 0%, #ff934f 100%);
+  --grad-accent-soft: linear-gradient(
+    135deg,
+    rgba(255, 100, 48, 0.16) 0%,
+    rgba(30, 214, 181, 0.09) 100%
+  );
 
   /* ---------- 语义色 ---------- */
-  --ok: #35d18a;
-  --warn: #f0b23c;
-  --danger: #ff5f56;
-  --energy: #ff7a45; /* 训练负荷 / PR 强调 */
+  --ok: #29cf86;
+  --warn: #f2b43b;
+  --danger: #ff5852;
+  --energy: #ff6430;
 
-  /* 心率区间（Z1→Z5，与后端 zones 字段对应） */
+  /* 心率区间（Z1→Z5） */
   --z1: #2fb56f;
-  --z2: #22b8a5;
-  --z3: #e0a63c;
-  --z4: #ff7a45;
-  --z5: #e5534b;
+  --z2: #1ed6b5;
+  --z3: #e8ad38;
+  --z4: #ff6430;
+  --z5: #e5484d;
 
-  /* ---------- 排版刻度 ---------- */
-  --font-sans: "Inter", system-ui, -apple-system, "Segoe UI", "PingFang SC",
-    "Microsoft YaHei", sans-serif;
-  --font-mono: "SFMono-Regular", "JetBrains Mono", ui-monospace, Menlo, Consolas,
+  /* ---------- 排版刻度（紧凑精致，避免侧栏臃肿） ---------- */
+  --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
+    system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas,
     monospace;
 
-  /* 刻度整体比首版 +2px：原 10~12px 的微标签在 1080p 上偏小、久看吃力 */
-  --fs-2xs: 13px; /* 微标签：时间戳 / 序号 / kbd / 角标 */
-  --fs-xs: 14px; /* 辅助说明 */
-  --fs-sm: 15px; /* 次要正文 / 表格 */
-  --fs-base: 16px; /* 正文 */
-  --fs-md: 18px; /* 小标题 */
-  --fs-lg: 22px; /* 区块标题 */
-  --fs-xl: 28px;
-  --fs-2xl: 36px;
-  --fs-3xl: 46px;
+  --fs-2xs: 11.5px;
+  --fs-xs: 12.5px;
+  --fs-sm: 13.5px;
+  --fs-base: 14.5px;
+  --fs-md: 16px;
+  --fs-lg: 20px;
+  --fs-xl: 26px;
+  --fs-2xl: 34px;
+  --fs-3xl: 44px;
 
   --fw-normal: 400;
   --fw-medium: 500;
@@ -90,15 +88,15 @@
   --fw-bold: 700;
 
   --lh-tight: 1.25;
-  --lh-normal: 1.55;
+  --lh-normal: 1.6;
   --lh-loose: 1.8;
 
   /* ---------- 圆角 ---------- */
   --r-xs: 6px;
   --r-sm: 9px;
-  --r-md: 13px;
-  --r-lg: 18px;
-  --r-xl: 24px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-xl: 22px;
   --r-full: 999px;
 
   /* ---------- 间距刻度 ---------- */
@@ -112,22 +110,22 @@
   --sp-8: 40px;
 
   /* ---------- 阴影 / 光效 ---------- */
-  --hairline-top: inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.32);
-  --shadow-2: 0 10px 28px -12px rgba(0, 0, 0, 0.6);
-  --shadow-3: 0 28px 64px -24px rgba(0, 0, 0, 0.72);
-  --ring-accent: 0 0 0 1px rgba(61, 139, 255, 0.45),
-    0 10px 34px -12px rgba(61, 139, 255, 0.55);
-  --glow-ok: 0 0 0 1px rgba(53, 209, 138, 0.4);
-  --glow-danger: 0 0 0 1px rgba(255, 95, 86, 0.42);
-  --glow-warn: 0 0 0 1px rgba(240, 178, 60, 0.42);
+  --hairline-top: inset 0 1px 0 rgba(255, 255, 255, 0.055);
+  --shadow-1: 0 1px 3px rgba(0, 0, 0, 0.36);
+  --shadow-2: 0 12px 30px -12px rgba(0, 0, 0, 0.65);
+  --shadow-3: 0 28px 64px -22px rgba(0, 0, 0, 0.78);
+  --ring-accent: 0 0 0 1px rgba(255, 100, 48, 0.45),
+    0 10px 30px -12px rgba(255, 100, 48, 0.5);
+  --glow-ok: 0 0 0 1px rgba(41, 207, 134, 0.4);
+  --glow-danger: 0 0 0 1px rgba(255, 88, 82, 0.42);
+  --glow-warn: 0 0 0 1px rgba(242, 180, 59, 0.42);
 
   /* ---------- 动效 ---------- */
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
   --t-fast: 120ms;
   --t-base: 200ms;
-  --t-slow: 340ms;
+  --t-slow: 320ms;
 
   /* ---------- 层级 ---------- */
   --z-bg: 0;
@@ -137,20 +135,17 @@
   --z-modal: 60;
   --z-toast: 80;
 
-  /* ---------- 布局尺寸 ---------- */
-  --rail-w: 110px;
-  --sidebar-w: 268px;
-  --panel-w: 300px;
-  --content-max: 940px;
+  /* ---------- 布局尺寸（精炼侧栏，把空间还给对话主舞台） ---------- */
+  --rail-w: 74px;
+  --sidebar-w: 242px;
+  --panel-w: 276px;
+  --content-max: 860px;
 
-  /* ---------- 壁纸（由外观设置注入，无壁纸时为空） ---------- */
+  /* ---------- 壁纸 ---------- */
   --wallpaper: none;
 }
 
-/* ============================================================================
-   兼容映射：旧组件使用的变量名 → 新令牌
-   （新代码请勿使用，重构完成后可删除本段）
-   ========================================================================== */
+/* 兼容映射 */
 :root {
   --bg: var(--surface-0);
   --bg-soft: var(--surface-1);
@@ -162,14 +157,14 @@
   --text-soft: var(--ink-2);
   --muted: var(--ink-3);
   --faint: var(--ink-4);
-  --accent-soft: rgba(61, 139, 255, 0.14);
-  --danger-soft: rgba(255, 95, 86, 0.14);
-  --user-msg: #2b4a78;
+  --accent-soft: rgba(255, 100, 48, 0.14);
+  --danger-soft: rgba(255, 88, 82, 0.14);
+  --user-msg: #2a221f;
   --assistant-msg: var(--surface-2);
   --msg-border: var(--line-2);
-  --code-bg: #0f141c;
-  --pre-bg: #0b0f16;
-  --pre-text: #d7dce3;
+  --code-bg: #11151d;
+  --pre-bg: #0c0f15;
+  --pre-text: #d8dee8;
   --node-bg: var(--surface-2);
   --node-running: var(--accent);
   --node-done: var(--ok);
@@ -177,89 +172,75 @@
 }
 
 /* ============================================================================
-   浅色 / 灰白主题（data-theme="light"）
-   ----------------------------------------------------------------------------
-   层级逻辑与深色相反：深色靠「越亮越高」，浅色靠「越白越高」。
-     surface-0 应用底（最灰） → surface-1 面板 → surface-2 卡片（纯白，最高）
-     → surface-3 悬停 / 卡片顶渐变（比白略灰） → surface-4 凹陷层（输入框内层）
-   语义色统一压深一档，保证在白底上的对比度；hairline 换成白色内高光，
-   投影从「黑色重影」换成「极淡灰晕」，避免白底上发脏。
+   浅色工作室主题（data-theme="light"）
    ========================================================================== */
 :root[data-theme='light'] {
-  /* ---------- 表面分层 ---------- */
-  --surface-0: #e8ecf2;
-  --surface-1: #f4f6f9;
+  --surface-0: #eceef2;
+  --surface-1: #f6f7f9;
   --surface-2: #ffffff;
-  --surface-3: #f2f4f8;
-  --surface-4: #e7ebf1;
-  --glass: rgba(255, 255, 255, 0.7);
-  --glass-strong: rgba(248, 250, 252, 0.9);
+  --surface-3: #f1f3f6;
+  --surface-4: #e6e9ef;
+  --glass: rgba(255, 255, 255, 0.78);
+  --glass-strong: rgba(248, 249, 251, 0.92);
 
-  /* ---------- 描边（改用深色低透明，白底才看得见） ---------- */
-  --line: rgba(15, 23, 42, 0.09);
+  --line: rgba(15, 23, 42, 0.085);
   --line-2: rgba(15, 23, 42, 0.14);
   --line-3: rgba(15, 23, 42, 0.22);
 
-  /* ---------- 文字 ---------- */
-  --ink: #141a24;
-  --ink-2: #46505f;
-  --ink-3: #6a7484;
-  --ink-4: #8d96a4;
+  --ink: #14171f;
+  --ink-2: #444d5c;
+  --ink-3: #6c7585;
+  --ink-4: #8e97a6;
   --ink-inv: #ffffff;
 
-  /* ---------- 主题中性色 ---------- */
-  --code-ink: #1f4d8f;
+  --code-ink: #b83d14;
   --row-alt: rgba(15, 23, 42, 0.022);
-  --grid-ink: rgba(15, 23, 42, 0.04);
-  --ambient-opacity: 0.42;
-  --sel-bg: rgba(47, 122, 229, 0.22);
-  --sel-ink: #0b1220;
-  --veil: rgba(15, 23, 42, 0.28);
-  --veil-strong: rgba(15, 23, 42, 0.4);
-  --sheen: rgba(15, 23, 42, 0.05);
+  --grid-ink: rgba(15, 23, 42, 0.036);
+  --ambient-opacity: 0.36;
+  --sel-bg: rgba(220, 74, 26, 0.2);
+  --sel-ink: #14171f;
+  --veil: rgba(15, 23, 42, 0.26);
+  --veil-strong: rgba(15, 23, 42, 0.42);
+  --sheen: rgba(15, 23, 42, 0.045);
   --foot-bg: rgba(15, 23, 42, 0.03);
-  --coach-ink: #c2551a;
-  --hero-ink-grad: linear-gradient(180deg, #1b2431, #4a5b73);
+  --coach-ink: #c7471a;
+  --hero-ink-grad: linear-gradient(180deg, #161a23, #4a5568);
 
-  /* ---------- 品牌色（压深一档换取白底可读性） ---------- */
-  --accent: #2f7ae5;
-  --accent-hi: #1f5fbf;
-  --accent-2: #12b3a8;
-  --grad-accent: linear-gradient(135deg, #2f7ae5 0%, #12b3a8 100%);
+  --accent: #dc4a1a;
+  --accent-hi: #be3a10;
+  --accent-2: #0d9f88;
+  --grad-accent: linear-gradient(135deg, #dc4a1a 0%, #f07635 100%);
   --grad-accent-soft: linear-gradient(
     135deg,
-    rgba(47, 122, 229, 0.12) 0%,
-    rgba(18, 179, 168, 0.1) 100%
+    rgba(220, 74, 26, 0.11) 0%,
+    rgba(13, 159, 136, 0.08) 100%
   );
 
-  /* ---------- 语义色 ---------- */
-  --ok: #12a05f;
+  --ok: #129c5c;
   --warn: #b8790c;
   --danger: #d93b45;
-  --energy: #e05a22;
+  --energy: #dc4a1a;
 
-  /* 心率区间（同色系压深，保证白底可辨） */
   --z1: #1f9c5c;
-  --z2: #109c8c;
+  --z2: #0d9f88;
   --z3: #c08a1e;
-  --z4: #e05a22;
+  --z4: #dc4a1a;
   --z5: #cf352d;
 
-  /* ---------- 阴影 / 光效：白底不能压黑，改用极淡灰晕 ---------- */
-  --hairline-top: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --hairline-top: inset 0 1px 0 rgba(255, 255, 255, 0.92);
   --shadow-1: 0 1px 2px rgba(16, 24, 40, 0.06);
-  --shadow-2: 0 10px 28px -14px rgba(16, 24, 40, 0.2);
-  --shadow-3: 0 28px 64px -26px rgba(16, 24, 40, 0.26);
-  --ring-accent: 0 0 0 1px rgba(47, 122, 229, 0.5), 0 10px 34px -12px rgba(47, 122, 229, 0.42);
-  --glow-ok: 0 0 0 1px rgba(18, 160, 95, 0.42);
+  --shadow-2: 0 10px 26px -14px rgba(16, 24, 40, 0.18);
+  --shadow-3: 0 26px 60px -24px rgba(16, 24, 40, 0.24);
+  --ring-accent: 0 0 0 1px rgba(220, 74, 26, 0.45),
+    0 10px 30px -12px rgba(220, 74, 26, 0.32);
+  --glow-ok: 0 0 0 1px rgba(18, 156, 92, 0.42);
   --glow-danger: 0 0 0 1px rgba(217, 59, 69, 0.42);
   --glow-warn: 0 0 0 1px rgba(184, 121, 12, 0.42);
 
-  /* ---------- 兼容层（旧变量名，指向深色硬编码值的那几个） ---------- */
-  --accent-soft: rgba(47, 122, 229, 0.12);
+  --accent-soft: rgba(220, 74, 26, 0.12);
   --danger-soft: rgba(217, 59, 69, 0.12);
-  --user-msg: #dbe8fb;
-  --code-bg: #f3f5f9;
-  --pre-bg: #f2f5fa;
-  --pre-text: #2b3444;
+  --user-msg: #fbe7df;
+  --code-bg: #f4f5f8;
+  --pre-bg: #f3f5f9;
+  --pre-text: #273040;
 }
