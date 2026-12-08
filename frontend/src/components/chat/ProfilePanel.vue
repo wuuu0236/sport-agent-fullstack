@@ -3,7 +3,7 @@
     <header class="p-head">
       <div>
         <h3 class="p-title">用户画像</h3>
-        <p class="p-sub">来自长期记忆 <code>USER.md</code></p>
+        <p class="p-sub">长期记忆 · <code>SQLite</code></p>
       </div>
       <button class="refresh" title="刷新" :class="{ spinning }" @click="reload">
         <span v-html="REFRESH_ICON" />
@@ -260,7 +260,13 @@ async function doDelete(i: number, id: number) {
   place-items: center;
   border-radius: var(--r-sm);
   color: var(--ink-4);
-  transition: color var(--t-fast) var(--ease-out), background var(--t-fast) var(--ease-out);
+  opacity: 0;
+  transition: opacity var(--t-fast) var(--ease-out), color var(--t-fast) var(--ease-out),
+    background var(--t-fast) var(--ease-out);
+}
+.fact:hover .del,
+.fact:focus-within .del {
+  opacity: 1;
 }
 .del:hover {
   color: var(--danger);

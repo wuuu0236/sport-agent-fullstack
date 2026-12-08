@@ -7,9 +7,9 @@
         <span v-html="status === 'done' ? DONE_ICON : BOLT_ICON" />
       </span>
       <div class="th-text">
-        <h4 class="th-title">多 Agent 协作</h4>
+        <h4 class="th-title">三 Agent 协作链路</h4>
         <p class="th-sub">
-          {{ status === 'running' ? '主 Agent 正在拆解与派发…' : `已完成 ${doneCount}/${steps.length} 步` }}
+          {{ status === 'running' ? '正在并行调用工具与安全核验…' : `已完成 ${doneCount}/${steps.length} 步协作` }}
         </p>
       </div>
       <span class="th-count num">{{ steps.length }} 步</span>
@@ -39,7 +39,7 @@
         <div class="body">
           <div class="line-row">
             <span class="mini" :style="{ color: meta(s.name).hue }" v-html="meta(s.name).icon" />
-            <span class="label">{{ meta(s.name).label }}</span>
+            <span class="label">{{ s.label || meta(s.name).label }}</span>
             <code class="name">{{ s.name }}</code>
             <span class="state">{{ statusText(s.status) }}</span>
             <button
