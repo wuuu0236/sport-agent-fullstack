@@ -3,7 +3,7 @@ import json
 import re
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
-from . import memory, supervisor, skill_loader
+from . import memory, supervisor
 from . import config
 from .sport_data import SportStore
 from .importers import parse_gpx, parse_csv
@@ -40,23 +40,11 @@ def _strip_meta(reply: str) -> str:
 
 
 def process(user_msg: str) -> str:
-    """端到端处理一条用户消息：路由 → skill 注入 → Agent → 记忆。
-
-    多意图：一条消息含多件事（「记下膝盖疼,顺便查下周天气」）时拆开逐一处理，
-    合并回复。元动作（记住/存技能/补丁）整体优先，不拆分——避免拆坏技能正文。
-    """
+    """端到端处理一条用户消息：路由 → Agent → 记忆。"""
     user_msg = (user_msg or "").strip()
     if not user_msg:
         return "（空消息）"
     memory.append_session("user", user_msg)
-
-    # 技能蒸馏/补丁 有结构化正文（可能含句号），必须整体处理、不能拆分；
-    # 记忆意图允许拆分——记忆事实很短，且常与其他意图并存（「记下X，顺便查Y」）。
-    if (skill_loader.is_distill_intent(user_msg)
-            or skill_loader.is_patch_intent(user_msg)):
-        reply = _process_one(user_msg)
-        memory.append_session("assistant", _strip_meta(reply))
-        return reply
 
     segs = _split_intents(user_msg)
     if len(segs) > 1:
@@ -70,39 +58,19 @@ def process(user_msg: str) -> str:
 
 
 def _process_one(user_msg: str) -> str:
-    """单条消息的完整链路：元动作 → 领域路由 → skill → Agent → 记忆。"""
-    # 元动作（meta-action）优先级最高：记忆 / 技能蒸馏 / 技能补丁
-    # —— 这类「关于系统本身」的指令要先于领域路由与 skill agent 覆盖判定。
+    """单条消息的完整链路：元动作 → 领域路由 → Agent → 记忆。"""
     if is_memory_intent(user_msg):
         agent_name = "memory"
         agent = supervisor.get_agent(agent_name)
         return f"[{agent_name}] {agent.handle(user_msg)}"
 
-    if skill_loader.is_distill_intent(user_msg):
-        return f"[skill] {skill_loader.distill_skill(user_msg)}"
-
-    if skill_loader.is_patch_intent(user_msg):
-        return f"[skill] {skill_loader.patch_skill(user_msg)}"
-
-    # —— 以下是常规领域路由 ——
     agent_name = supervisor.route(user_msg)
-    hits = supervisor.detect_skills(user_msg)
-    # 记忆已在上层拦截；此处仅处理领域 skill 的 agent 覆盖：
-    # 命中 skill 声明的主理 agent（如 coach_hr_zones→coach）时渐进式覆盖路由。
-    for s in hits:
-        sa = s.get("agent")
-        if sa and sa in supervisor.get_all_agents():
-            agent_name = sa
-            break
     agent = supervisor.get_agent(agent_name)
-    ctx = {"skills": hits}
-    reply = agent.handle(user_msg, ctx=ctx)
-    # 空回复兜底：模型偶发返回空串时，绝不把「什么都没说」抛给用户
+    reply = agent.handle(user_msg, ctx={})
     if not (reply or "").strip():
         reply = ("抱歉，这个方向的回答暂时没生成出来。可以换个说法再问，"
-                 "或明确告诉我你想做什么：记录训练/分析数据/联网搜索/写文案。")
-    tag = f"\n🔌 已启用技能：{skill_loader.skill_names(hits)}" if hits else ""
-    return f"[{agent_name}] {reply}{tag}"
+                 "或明确告诉我你想做什么：记录训练/分析数据/联网搜索/制定计划。")
+    return f"[{agent_name}] {reply}"
 
 
 def _state():

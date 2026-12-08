@@ -1,13 +1,6 @@
-"""Supervisor（轻量路由）：供 /chat 单 Agent 路径的一次性意图路由 + skill 检测。
-
-注意：真正的多 Agent 主从分发在 orchestrator.py 的 SupervisorAgent（/supervise）。
-这里保留的是「一条消息 → 一个 Agent」的快速路由，供普通问答使用。
-路由结果用新体系 agent 名（recorder/analyst/searcher/clinician/planner/memory/general）。
-2026-12 起 expert / writer / scheduler 已删除，原先归它们的请求落到 coach 或 general。
-"""
+"""Supervisor（轻量路由）：供离线 mock 模式 / `/route` 端点的单 Agent 路由。"""
 from . import config, llm
 from .agents import get_agent, get_all_agents, agent_catalog
-from .skill_loader import match_skills
 
 _ROUTING_PROMPT_TMPL = """你是一个个人助理的调度器。根据用户消息，判断它属于哪个专业 Agent 的职责。
 可选 Agent 及其职责：
@@ -36,11 +29,6 @@ def route(user_msg: str) -> str:
     except Exception:
         pass
     return kw
-
-
-def detect_skills(user_msg: str):
-    """返回命中当前消息的 skill 列表（供 server 注入 Agent 上下文）。"""
-    return match_skills(user_msg)
 
 
 def _keyword_route(msg: str) -> str:
