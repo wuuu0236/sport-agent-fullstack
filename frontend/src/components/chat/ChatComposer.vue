@@ -37,7 +37,8 @@
           "
           @click="deepMode = !deepMode"
         >
-          <span class="deep-ico" v-html="FLOW_ICON" />
+          <i v-if="deepMode" class="deep-dot" />
+          <span v-else class="deep-ico" v-html="FLOW_ICON" />
           <span>深度分析</span>
         </button>
         <AppButton
@@ -136,8 +137,9 @@ function onPaste(e: ClipboardEvent) {
     box-shadow var(--t-base) var(--ease-out);
 }
 .composer.focus {
-  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
-  box-shadow: var(--hairline-top), var(--shadow-2), 0 0 0 3px rgba(61, 139, 255, 0.12);
+  border-color: color-mix(in srgb, var(--accent) 52%, transparent);
+  box-shadow: var(--hairline-top), var(--shadow-2),
+    0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
 }
 .busy {
   opacity: 0.85;
@@ -177,6 +179,7 @@ function onPaste(e: ClipboardEvent) {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
+  flex: none;
 }
 
 .icon-btn {
@@ -202,10 +205,12 @@ function onPaste(e: ClipboardEvent) {
 
 .deep-toggle {
   height: 30px;
-  padding: 0 10px;
+  padding: 0 11px;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
+  white-space: nowrap;
+  flex: none;
   border-radius: 999px;
   font-size: var(--fs-xs);
   color: var(--ink-3);
@@ -214,16 +219,25 @@ function onPaste(e: ClipboardEvent) {
   cursor: pointer;
   transition: color var(--t-fast) var(--ease-out),
     border-color var(--t-fast) var(--ease-out),
-    background var(--t-fast) var(--ease-out);
+    background var(--t-fast) var(--ease-out),
+    box-shadow var(--t-fast) var(--ease-out);
 }
 .deep-toggle:hover:not(:disabled) {
   color: var(--ink);
-  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 44%, transparent);
 }
 .deep-toggle.active {
   color: var(--accent-hi, var(--accent));
-  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 62%, transparent);
   background: color-mix(in srgb, var(--accent) 14%, transparent);
+  box-shadow: 0 0 14px -6px color-mix(in srgb, var(--accent) 70%, transparent);
+}
+.deep-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 8px var(--accent);
 }
 .deep-toggle:disabled {
   opacity: 0.55;

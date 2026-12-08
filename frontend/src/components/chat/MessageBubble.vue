@@ -75,16 +75,20 @@ async function copy() {
 /* ---------- 用户气泡 ---------- */
 .bubble.user {
   max-width: 78%;
-  padding: 11px 15px;
+  padding: 10px 15px;
   border-radius: var(--r-lg) var(--r-lg) var(--r-xs) var(--r-lg);
-  background: linear-gradient(135deg, #2f6fd0 0%, #2b5aa8 100%);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--accent) 84%, #1a110e) 0%,
+    color-mix(in srgb, var(--accent) 66%, #140d0b) 100%
+  );
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, rgba(255, 255, 255, 0.12));
   box-shadow: var(--hairline-top), var(--shadow-2);
 }
 .utext {
   font-size: var(--fs-base);
   line-height: var(--lh-normal);
-  color: #f2f7ff;
+  color: #fff8f5;
   white-space: pre-wrap;
   word-break: break-word;
 }
