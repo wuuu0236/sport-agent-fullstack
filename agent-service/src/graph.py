@@ -24,13 +24,14 @@
 import datetime
 import logging
 import re
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from . import config, llm, memory, plan_store, review_rules, tools as tool_mod
+from . import config, llm, memory, plan_store, review_rules, telemetry, tools as tool_mod
 from .agents import get_agent
 from .agents.coach_agent import CoachAgent
 from .agents.planner_agent import PLAN, deliverable_of
@@ -72,6 +73,7 @@ _DEEP_DIRECTIVE = (
 class CoachGraphState(TypedDict, total=False):
     task: str
     force_deep: bool
+    single_agent_only: bool
     messages: list
     pending_calls: list
     tool_rounds: int
@@ -80,9 +82,12 @@ class CoachGraphState(TypedDict, total=False):
     author: str
     used_planner: bool
     safety_trigger: bool
+    reviewed: bool
     review: str
+    review_verdict: str
     review_issues: str
     review_unavailable: bool
+    rewritten: bool
     plan_staged: bool
     output: str
     thread_id: str
@@ -141,7 +146,11 @@ def should_review(state: CoachGraphState) -> bool:
       2. 本轮调用了 PlannerAgent 出周期计划或周报；
       3. 工具触发了安全信号（命中康复知识库，或 ACWR 过载风险 elevated/high）；
       4. 用户原话明确提及疼痛/受伤/体态不适。
+
+    A/B 评测开关：`single_agent_only=True` 时关闭评审，用于公平对比单 Agent 基线。
     """
+    if state.get("single_agent_only"):
+        return False
     if not _deliverable(state.get("draft") or ""):
         return False
     return bool(
@@ -298,7 +307,15 @@ def _build_graph(emit, backend: GraphBackend | None = None):
                 messages.extend(history)
             messages.append({"role": "user", "content": task})
 
-        avail_tools = tool_mod.TOOL_SCHEMAS if rounds < _MAX_TOOL_ROUNDS else None
+        avail_tools = None
+        if rounds < _MAX_TOOL_ROUNDS:
+            if state.get("single_agent_only"):
+                avail_tools = [
+                    t for t in tool_mod.TOOL_SCHEMAS
+                    if (t.get("function") or {}).get("name") != "delegate_to_planner"
+                ]
+            else:
+                avail_tools = tool_mod.TOOL_SCHEMAS
         resp = store.call_coach(messages, tools=avail_tools, force_deep=force_deep)
 
         calls = resp.get("tool_calls") or []
@@ -424,14 +441,38 @@ def _build_graph(emit, backend: GraphBackend | None = None):
                 "review_unavailable": unavailable,
             })
             if unavailable:
-                return {"review": "", "review_issues": "", "review_unavailable": True}
+                return {
+                    "reviewed": True,
+                    "review": "",
+                    "review_verdict": "unavailable",
+                    "review_issues": "",
+                    "review_unavailable": True,
+                }
         except Exception as e:  # noqa: BLE001
             emit({"type": "agent_error", "agent": "reviewer", "id": "review", "error": str(e)})
-            return {"review": "", "review_issues": "", "review_unavailable": True}
+            return {
+                "reviewed": True,
+                "review": "",
+                "review_verdict": "unavailable",
+                "review_issues": "",
+                "review_unavailable": True,
+            }
 
         if not _review_failed(review_text):
-            return {"review": "", "review_issues": "", "review_unavailable": False}
-        return {"review": review_text, "review_issues": "", "review_unavailable": False}
+            return {
+                "reviewed": True,
+                "review": "",
+                "review_verdict": "pass",
+                "review_issues": "",
+                "review_unavailable": False,
+            }
+        return {
+            "reviewed": True,
+            "review": review_text,
+            "review_verdict": "issues",
+            "review_issues": "",
+            "review_unavailable": False,
+        }
 
     def rewrite_node(state: CoachGraphState) -> dict:
         author = state.get("author") or "coach"
@@ -451,7 +492,7 @@ def _build_graph(emit, backend: GraphBackend | None = None):
                     "rewrite": True,
                     "output": rewritten[:200],
                 })
-                return {"draft": rewritten, "review_issues": ""}
+                return {"draft": rewritten, "review_issues": "", "rewritten": True}
             emit({
                 "type": "agent_error",
                 "agent": author,
@@ -467,7 +508,7 @@ def _build_graph(emit, backend: GraphBackend | None = None):
                 "rewrite": True,
                 "error": str(e),
             })
-        return {"review_issues": review_text}
+        return {"review_issues": review_text, "rewritten": False}
 
     def finish_node(state: CoachGraphState) -> dict:
         task = state["task"]
@@ -592,28 +633,76 @@ def _emit_tool_done(emit, call: dict, res: dict) -> None:
         })
 
 
-def run_orchestration(task: str, emit=None, backend=None, force_deep: bool = False) -> tuple:
-    """运行轻量三 Agent 协作图，返回 (最终文本, 运行元信息)。"""
+def run_orchestration(
+    task: str,
+    emit=None,
+    backend=None,
+    force_deep: bool = False,
+    single_agent_only: bool = False,
+    trace_source: str | None = "live",
+) -> tuple:
+    """运行轻量三 Agent 协作图，返回 (最终文本, 运行元信息)。
+
+    - `single_agent_only=True`：A/B 评测开关，关闭 Planner 与 Reviewer，仅跑 Coach + Tools；
+    - `trace_source`：埋点来源（"live" / "eval" / None 跳过落库）；传入自定义打桩 backend 时
+      默认不写 `eval.db`，避免离线单测污染数据目录。
+    """
     emit = emit or (lambda _e: None)
     emit({"type": "start"})
     store = backend or GraphBackend()
+    run_id = f"run-{uuid.uuid4().hex[:12]}"
+    t0 = time.perf_counter()
+
     if config.CONFIG.mock_mode and backend is None and force_deep:
         return _mock_deep_run(task, emit, store)
 
+    llm.start_usage_tracking()
     graph = _build_graph(emit, store)
     init: CoachGraphState = {
         "task": task,
         "force_deep": force_deep,
+        "single_agent_only": single_agent_only,
         "tool_rounds": 0,
         "tool_outputs": [],
         "used_planner": False,
         "safety_trigger": False,
+        "reviewed": False,
+        "review_verdict": "skipped",
+        "rewritten": False,
         "plan_staged": False,
-        "thread_id": f"run-{uuid.uuid4().hex[:12]}",
+        "thread_id": run_id,
     }
-    final_state = graph.invoke(init)
+    try:
+        final_state = graph.invoke(init)
+    finally:
+        usage = llm.consume_usage_tracking()
+
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+    output = final_state.get("output", "") or ""
+    used_planner = bool(final_state.get("used_planner"))
+    reviewed = bool(final_state.get("reviewed"))
+    agent_tier = 3 if used_planner else (2 if reviewed else 1)
+    tools_called = [item["tool"] for item in (final_state.get("tool_outputs") or []) if item.get("tool")]
+    variant = "single_agent" if single_agent_only else "three_agent"
+
     meta = {
-        "used_planner": bool(final_state.get("used_planner")),
+        "run_id": run_id,
+        "variant": variant,
+        "agent_tier": agent_tier,
+        "author": final_state.get("author") or "coach",
+        "force_deep": bool(force_deep),
+        "tools_called": tools_called,
+        "used_planner": used_planner,
+        "reviewed": reviewed,
+        "review_verdict": final_state.get("review_verdict") or "skipped",
+        "rewritten": bool(final_state.get("rewritten")),
         "plan_staged": bool(final_state.get("plan_staged")),
+        "degraded": not _deliverable(output),
+        "latency_ms": latency_ms,
+        **usage,
     }
-    return final_state.get("output", "") or "", meta
+
+    if trace_source and backend is None:
+        telemetry.record_trace({**meta, "source": trace_source, "task": task})
+
+    return output, meta

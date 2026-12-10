@@ -21,7 +21,7 @@ import threading
 import traceback
 from queue import Queue
 
-from src import config, memory, intent
+from src import config, memory, intent, telemetry
 # 意图判定：LLM 结构化分类为主，关键词规则为兜底（2026-09-16，见 src/intent.py）。
 # `_needs_orchestration` 这个名字保留为规则兜底的别名——它仍是 classify() 的降级路径，
 # 不是死代码，同时也是意图回归测试的直接入口（tests/test_intent.py）。
@@ -83,6 +83,25 @@ class ImportReq(BaseModel):
 @app.get("/health")
 def health():
     return {"status": "ok", "mock": config.CONFIG.mock_mode, "model": config.CONFIG.LLM_MODEL}
+
+
+@app.get("/eval/summary")
+def eval_summary(source: str = "live"):
+    """可观测中台汇总：延迟 P50/P95、Token、前缀缓存命中率、1/2/3 Agent 占比、工具频次与评审统计。"""
+    src = None if source == "all" else source
+    return telemetry.aggregate_stats(source=src)
+
+
+@app.get("/eval/traces")
+def eval_traces(limit: int = 30, source: str = ""):
+    """最近 N 条执行 Trace（source 留空返回全部，可按 live / eval 过滤）。"""
+    return {"traces": telemetry.list_traces(limit=limit, source=source or None)}
+
+
+@app.get("/eval/runs")
+def eval_runs(limit: int = 10):
+    """历史黄金评测集与单/多 Agent A/B 对照归档。"""
+    return {"runs": telemetry.list_eval_runs(limit=limit)}
 
 
 # 编排中间产出写进 session 时每个子 Agent 的截断长度：只是给追问留上下文，
