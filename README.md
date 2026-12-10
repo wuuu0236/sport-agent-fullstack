@@ -122,13 +122,17 @@ sport-agent-fullstack/
 │   ├── requirements.txt / requirements-dev.txt / requirements-ocr.txt
 │   ├── .env            # 含 LLM_API_KEY（已被根目录 .gitignore 排除，切勿提交）
 │   ├── data/           # 记忆与训练记录（自动生成）；暂存队列在 staged.db（SQLite，抗重启）
-│   ├── tests/          # pytest 249 条（20 个测试文件）：Tool Calling / 强类型工具箱 / 三 Agent 协作图 / 计划评审自动暂存 / 评审规则 / 解析 / 意图 / 分析 / 计划 / 人格核心 / 存储 / 记忆删除 / 检索 / 暂存 / 落库防线 / 截图导入 / LLM 超时 / 编排上下文 / HTTP 鉴权
+│   ├── tests/          # pytest 257 条（22 个测试文件）：可观测埋点 / 黄金评测与 A/B 对比 / Tool Calling / 强类型工具箱 / 三 Agent 协作图 / 计划评审自动暂存 / 评审规则 / 解析 / 意图 / 分析 / 计划 / 人格核心 / 存储 / 记忆删除 / 检索 / 暂存 / 落库防线 / 截图导入 / LLM 超时 / 编排上下文 / HTTP 鉴权
+│   ├── eval/           # 黄金评测集（dataset.json，4类×6=24条）与评测报告产物（eval/reports/ 已排除入库）
+│   ├── run_eval.py     # 轻量评测与可观测中台 CLI：一键跑离线/真实 LLM 单 vs 三 Agent A/B 对照与埋点汇总
 │   ├── .venv/          # 项目专属虚拟环境（LangGraph 依赖，不入库）
 │   ├── _dump_prompt.py # 诊断工具：打印当前三 Agent 主路径发给 Coach 的完整提示词
 │   └── src/
-│       ├── graph.py             # LangGraph StateGraph 轻量三 Agent 协作图：coach ⇄ tools → [review → rewrite] → finish（含评审后自动暂存计划）
+│       ├── graph.py             # LangGraph StateGraph 轻量三 Agent 协作图：coach ⇄ tools → [review → rewrite] → finish（含自动埋点与 A/B 开关）
 │       ├── tools.py             # 8 个强类型 Tool（OpenAI JSON Schema 手写协议）+ Planner Agent-as-Tool + 安全门控 meta
-│       ├── llm.py               # OpenAI 兼容 HTTP 调用层（chat / chat_with_tools / embed / vision + 指数退避重试 + timeout）
+│       ├── telemetry.py         # 轻量可观测与评测存储（data/eval.db SQLite WAL：traces + eval_runs + P50/P95/缓存命中率聚合）
+│       ├── eval_runner.py       # 沙箱隔离黄金评测引擎：确定性硬指标 + 可选跨模型 LLM-as-a-Judge + Markdown/JSON A/B 报告
+│       ├── llm.py               # OpenAI 兼容 HTTP 调用层（chat / chat_with_tools / token 用量追踪 / embed / vision）
 │       ├── review_rules.py      # 评审第一层：规则检查（空/哨兵/降级/过短直接判不过，疑点提示不裁决）
 │       ├── intent.py            # 意图分类（离线 mock 兜底与单测保留）
 │       ├── orchestrator.py      # SupervisorAgent 门面（对外契约 run(task, emit, force_deep) 不变，内部委托 graph）
@@ -242,15 +246,21 @@ start-all.bat
 - **CORS**：旧版 `src/server.py`（休眠的 stdlib HTTP 入口）从 `*` 收紧为仅回显本机 Origin，并走同一 token 校验。
 - **异常脱敏**：Agent 内部异常只记服务端日志，客户端拿通用文案；旧版 `.env` 上传限制等回归见 `CHANGELOG.md`。
 
-## 测试（249 个用例，`pytest tests/` 全绿）
+## 测试与轻量评测中台（257 个用例，`pytest tests/` 全绿）
 
 ```bash
 cd agent-service
 .venv/Scripts/python -m pip install -r requirements-dev.txt   # pytest + httpx（venv 内）
 .venv/Scripts/python -m pytest tests/ -q
+
+# 轻量评测与可观测中台 CLI（沙箱隔离，不污染真实 data/）
+.venv/Scripts/python run_eval.py --mode offline --variant ab           # 0 成本离线自检（24 条 A/B）
+.venv/Scripts/python run_eval.py --mode live --variant ab --limit 8    # 真实 LLM 单 vs 三 Agent 抽样 A/B
+.venv/Scripts/python run_eval.py --mode live --variant three_agent --judge  # 全量 24 条 + 可选语义裁判
+.venv/Scripts/python run_eval.py --summary                             # 查看线上 eval.db 观测汇总
 ```
 
-`tests/` 下 20 个文件，覆盖十八层：
+`tests/` 下 22 个文件，覆盖二十层（其中新增 `test_telemetry.py` 覆盖 SQLite WAL 埋点与 DeepSeek/OpenAI 缓存 token 统计，`test_eval_runner.py` 覆盖 24 条黄金评测集、单/三 Agent A/B 对照与 `/eval/*` 观测端点）：
 
 | 层 | 文件 | 覆盖内容 |
 | --- | --- | --- |
@@ -404,6 +414,8 @@ POST /plan/apply | /plan/switch | /plan/delete | /plan/generate | /plan/discard
 > 的转发，否则画像删除、训练数据、计划等页面功能会静默失效。
 
 agent-service 还提供：
+- `GET /eval/summary?source=live`（可观测汇总：P50/P95 延迟、平均 Token、缓存命中率、1/2/3 Agent 分布、工具频次与评审统计）
+- `GET /eval/traces?limit=30`（最近执行 Trace 流水）· `GET /eval/runs?limit=10`（历史黄金评测归档）
 - `POST /supervise`（JSON：返回 `{agent:"supervisor", output, events[]}`；`?stream=1` 走 SSE）
 - `POST /commit`（`{}` 提交全部暂存；`{records:[...]}` 指定提交）
 - `POST /agent/{name}` 按名调用单个 Agent（供编排层/调试）
@@ -423,7 +435,8 @@ agent-service 还提供：
 
 | 日期 | 版本 / 主题 | 类型 | 测试数 |
 |------|------------|------|--------|
-| 2026-12-08 | **入口收口 + 移除冗余 Skill 系统**：`/chat` 真实模式统一进协作图（仅图外留「应用计划」确定性指令）；通过评审的训练计划自动暂存到左侧「计划」模块；移除已由 Tool Schema 取代的 `skill_loader`/`skills/` | `Changed` `Removed` | **249** |
+| 2026-12-10 | **轻量评测与可观测中台**：SQLite WAL 自动埋点（`eval.db`）、LLM token/缓存命中追踪、24 条沙箱黄金评测集与单/三 Agent A/B CLI（`run_eval.py`）+ `/eval/*` 接口（首轮评测即抓出「酸」字误触发伤痛门控并修复） | `Added` `Fixed` | **257** |
+| 2026-12-08 | **前端视觉升级 + 入口收口 + 移除冗余 Skill**：铁馆运动性能配色与响应式抽屉；`/chat` 真实模式统一进协作图；通过评审的训练计划自动暂存到左侧「计划」模块；移除已由 Tool Schema 取代的 `skill_loader`/`skills/` | `Changed` `Removed` | 249 |
 | 2026-12-07 | **轻量三 Agent 协作图重构**（Coach + Planner Agent-as-Tool + 条件安全 Reviewer）+ 手写原生并行 Tool Calling（8 工具，激活跨期查询/周聚合/ACWR）+ 前端「深度分析」胶囊开关 | `Changed` `Added` | 264 |
 | 2026-12-06 | SQLite 只读竞态修复（-wal 被并发 unlink）：记忆库/暂存库挂「看门连接」 | `Fixed` | 274 → **284** |
 | 2026-12-06 | **dispatch 分层并行**（层内并行 / 层间串行）+ 事件契约由「固定顺序」改为「约束式」 | `Changed` | 同上 |
