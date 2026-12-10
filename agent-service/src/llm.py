@@ -6,6 +6,7 @@
 - 全部失败后降级为人类可读的提示，不再把原始异常堆栈甩给用户。
 """
 import json
+import threading
 import time
 import urllib.request
 from urllib.error import HTTPError, URLError
@@ -14,6 +15,29 @@ from . import config
 # 重试参数
 _MAX_RETRIES = 3
 _BASE_DELAY_S = 0.6
+
+# 线程本地 LLM 用量累加器：供一次 graph.invoke 自动采集真实 token 与前缀缓存命中率，
+# 不改变 chat() / chat_with_tools() 既有返回签名，零侵入既有调用方。
+_USAGE_LOCAL = threading.local()
+
+
+def start_usage_tracking() -> None:
+    """开启当前线程的 LLM token 用量累计（每次编排运行前调用）。"""
+    _USAGE_LOCAL.stats = {
+        "llm_calls": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cached_tokens": 0,
+    }
+
+
+def consume_usage_tracking() -> dict:
+    """读取并清空当前线程累计的 LLM token 用量；未开启时返回零值字典。"""
+    s = getattr(_USAGE_LOCAL, "stats", None)
+    _USAGE_LOCAL.stats = None
+    if not s:
+        return {"llm_calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
+    return dict(s)
 
 
 def _should_retry(exc: Exception) -> bool:
@@ -30,12 +54,20 @@ def _should_retry(exc: Exception) -> bool:
 
 
 def _log_usage(data: dict):
-    """打印每次真实调用的 token 用量，重点看上下文缓存命中（DeepSeek 默认开启、
-    命中部分约 1/10 计费）。usage 字段名随模型/版本变化，这里整段打印便于核对。"""
+    """打印并累加每次真实调用的 token 用量与上下文缓存命中（DeepSeek 命中部分约 1/10 计费）。"""
     try:
         u = (data or {}).get("usage")
         if u:
             print(f"[LLM usage] {u}", flush=True)
+            stats = getattr(_USAGE_LOCAL, "stats", None)
+            if stats is not None:
+                stats["llm_calls"] += 1
+                stats["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
+                stats["completion_tokens"] += int(u.get("completion_tokens") or 0)
+                cached = u.get("prompt_cache_hit_tokens")
+                if cached is None:
+                    cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
+                stats["cached_tokens"] += int(cached or 0)
     except Exception:  # noqa: BLE001
         pass
 
